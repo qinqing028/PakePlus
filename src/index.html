@@ -6487,7 +6487,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '      $cand = New-Object -TypeName Windows.Media.SpeechRecognition.SpeechRecognizer',
         '    }',
         "    $c = New-Object -TypeName Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint -ArgumentList ([Windows.Media.SpeechRecognition.SpeechRecognitionScenario]::Dictation), 'dict'",
-        '    [void]$cand.Constraints.Append($c)',
+        '    [void]$cand.Constraints.Add($c)',
         '    $op = $cand.CompileConstraintsAsync()',
         '    $cr = Await $op ([Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult]) 8000',
         "    if ($cr -eq $null) { throw '约束编译超时' }",
