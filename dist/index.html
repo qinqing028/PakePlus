@@ -4237,9 +4237,30 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
           ok = await new Promise(res => {
             const v = document.createElement('video');
             const url = URL.createObjectURL(blob);
-            const to = setTimeout(() => { URL.revokeObjectURL(url); res(false); }, 3000);
-            v.onloadedmetadata = () => { clearTimeout(to); URL.revokeObjectURL(url); res(true); };
-            v.onerror = () => { clearTimeout(to); URL.revokeObjectURL(url); res(false); };
+            const ck = document.createElement('canvas');
+            ck.width = 8; ck.height = 8;
+            const cx2 = ck.getContext('2d');
+            let done = false;
+            const finish = val => {
+              if (done) return;
+              done = true;
+              clearTimeout(to);
+              try { v.removeAttribute('src'); v.load(); } catch (e) {}
+              URL.revokeObjectURL(url);
+              res(val);
+            };
+            const to = setTimeout(() => finish(false), 5000);
+            v.muted = true; v.playsInline = true; v.preload = 'auto';
+            // 关键：loadedmetadata 只说明容器能解析，不代表有解码器（MP4 尤其如此，
+            // 这正是上次误判仍录 MP4 的原因）。必须等 loadeddata（首帧解码完成）
+            // 并实际 drawImage 一次，才能真正证明“可解码”。
+            v.onloadeddata = () => {
+              try {
+                cx2.drawImage(v, 0, 0, 8, 8);
+                finish(v.videoWidth > 0 && v.videoHeight > 0);
+              } catch (e) { finish(false); }
+            };
+            v.onerror = () => finish(false);
             v.src = url;
           });
         }
@@ -4517,6 +4538,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 
       // ===== 选 MIME =====
       const mime = await this.pickMimeAsync(silent);
+      try { console.log('[rec] 录像格式 =', mime || '(浏览器默认)'); } catch (e) {}
       let mr;
       try {
         // 码率 8 Mbps：5 Mbps 对 1080p30 偏紧，画面复杂时压缩伪影会加重黑块感；
@@ -4694,7 +4716,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
         if (FC.app && FC.app.addAssetToTimeline) FC.app.addAssetToTimeline(asset.id, true);
         u.toast('录像已导入视频轨', 'success', 2400);
       } catch (err) {
-        u.toast('录像导入失败：' + ((err && err.message) || err), 'error', 3600);
+        u.toast('录像导入失败：' + ((err && err.message) || err) + '（本次格式 ' + type + '，' + (blob.size / 1048576).toFixed(1) + 'MB）', 'error', 5200);
       }
     }
   };
@@ -6509,15 +6531,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r7'",
+        "$ver = 'r8'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r7.dll'",
+        "$dll = Join-Path $env:TEMP 'fc-stt-r8.dll'",
         'try {',
         '  if (-not (Test-Path $dll)) {',
         '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
         '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
         "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
-        "    $cs = Join-Path $env:TEMP 'fc-stt-r7.cs'",
+        "    $cs = Join-Path $env:TEMP 'fc-stt-r8.cs'",
         "    $src = @'",
         'using System;',
         'using System.Text;',
@@ -6569,6 +6591,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
         "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
         "    $refs = @($rtRef, (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Globalization.winmd'))",
+        // winmd 内的类型引用了 System.Runtime 等“外观程序集”，csc 不会自动带上（否则 CS0012），
+        // 这里把 .NET Framework 的 Facades 目录整体加入引用
+        "    $fx = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\Facades'",
+        "    if (-not (Test-Path $fx)) { $fx = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\Facades' }",
+        '    if (Test-Path $fx) {',
+        '      Get-ChildItem -Path $fx -Filter *.dll | ForEach-Object { $refs += $_.FullName }',
+        '    }',
         "    $cscArgs = @('/nologo','/target:library','/platform:anycpu',('/out:\"' + $dll + '\"'))",
         "    foreach ($r in $refs) { $cscArgs += ('/reference:\"' + $r + '\"') }",
         "    $cscArgs += ('\"' + $cs + '\"')",
