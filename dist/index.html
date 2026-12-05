@@ -1182,7 +1182,17 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
   } catch (e) {}
   const envInfo = () => '来源 ' + location.protocol + '//' + (location.host || '(无host)') +
     (location.protocol === 'file:' ? '（不透明来源）' : '') +
+    (FC._csp ? '；页面 CSP：' + FC._csp : '') +
     (lastCsp ? '；CSP 拦截：' + lastCsp : '');
+  // 尽量拿到页面实际生效的 CSP（meta 标签或响应头），用于判断媒体加载被拒的真实原因
+  try {
+    const meta = document.querySelector('meta[http-equiv="Content-Security-Policy" i]');
+    if (meta && meta.content) FC._csp = meta.content;
+    fetch(location.href, { method: 'GET', cache: 'no-store' }).then(r => {
+      const csp = r.headers.get('content-security-policy');
+      if (csp) FC._csp = csp;
+    }).catch(() => {});
+  } catch (e) {}
 
   const TRACKS = [
     { id: 'text', name: '文字', icon: 'text', color: '#b18cff', accept: '' },
@@ -1614,7 +1624,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
         const ok = () => { if (settled) return; settled = true; clearTimeout(to); resolve(); };
         const to = setTimeout(() => fail(new Error('MediaSource 加载超时（60 秒）')), 60000);
         el.playsInline = true; el.preload = 'auto';
-        el.onerror = () => fail(new Error('MediaSource 播放错误'));
+        el.onerror = () => fail(new Error('MediaSource 播放错误（' + envInfo() + '）'));
         // 新版 Chromium/WebView2 的 srcObject 只接受 MediaSourceHandle/MediaStream，
         // 不接受 MediaSource 实例，因此优先用经典的 createObjectURL(mediaSource) 方式。
         try {
@@ -6675,15 +6685,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r10'",
+        "$ver = 'r11'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r10.dll'",
+        "$dll = Join-Path $env:TEMP 'fc-stt-r11.dll'",
         'try {',
         '  if (-not (Test-Path $dll)) {',
         '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
         '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
         "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
-        "    $cs = Join-Path $env:TEMP 'fc-stt-r10.cs'",
+        "    $cs = Join-Path $env:TEMP 'fc-stt-r11.cs'",
         "    $src = @'",
         'using System;',
         'using System.Text;',
@@ -6734,7 +6744,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         "    $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'",
         "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
         "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
-        '    $refs = @($rtRef, (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd"))',
+        '    $refs = @($rtRef, (Join-Path $wm "Windows.winmd"), (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd"))',
         // winmd 内的类型依赖 System.Runtime 等“外观程序集”（Facades），csc 不会自动引用，
         // 否则报 CS0012。这里按程序集名自动到 GAC / Facades / 运行时目录查找。
         '    function Resolve-Ref([string]$name) {',
