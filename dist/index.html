@@ -440,6 +440,9 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 .stt-body{display:flex;flex-direction:column;gap:10px;padding:16px 20px 18px}
 .stt-modal textarea#stt-text{width:100%;height:230px;resize:vertical;background:#0b0f14;color:var(--text);border:1px solid #242d38;border-radius:9px;padding:11px 13px;font-size:14.5px;line-height:1.75;font-family:inherit;outline:none;box-sizing:border-box}
 .stt-err{font-size:12px;line-height:1.65;color:#ffb4a6;background:#2a1512;border:1px solid #5a2a22;border-radius:8px;padding:9px 11px;word-break:break-all;user-select:text}
+.stt-status{font-size:12px;line-height:1.5;color:var(--muted);min-height:16px;word-break:break-word}
+.stt-status.ok{color:#6ee7b7}
+.stt-status.error{color:#ffb4a6}
 .stt-modal textarea#stt-text:focus{border-color:var(--brand)}
 .stt-meta{display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--muted)}
 .stt-check{display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
@@ -830,6 +833,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
     </div>
     <div class="stt-body">
       <textarea id="stt-text" readonly placeholder="点击「开始转写」后，对着麦克风说话，识别结果会实时显示在这里…&#10;（识别语言：简体中文）"></textarea>
+      <div class="stt-status" id="stt-status"></div>
       <div class="stt-err" id="stt-err" hidden></div>
       <div class="stt-meta">
         <span id="stt-count">0 字</span>
@@ -955,14 +959,6 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
     escape(s) {
       return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     },
-    fmtTime(t, decimals) {
-      t = Math.max(0, t || 0);
-      const d = decimals == null ? 1 : decimals;
-      const m = Math.floor(t / 60);
-      const s = t - m * 60;
-      const ss = (s < 10 ? '0' : '') + s.toFixed(d);
-      return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' + s.toFixed(d) : s.toFixed(d)).replace(/^0(\d)/, '$1');
-    },
     fmtClock(t) {
       t = Math.max(0, t || 0);
       const m = Math.floor(t / 60), s = Math.floor(t % 60), cs = Math.floor((t % 1) * 10);
@@ -1029,12 +1025,41 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       const t = e.target;
       return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
     },
-    clampText(text, max) { return (text || '').slice(0, max || 2000); }
-  };
-
-  FC.fmt = {
-    time: u.fmtClock,
-    dur: u.fmtDur
+    /* ---- 编码助手（stt / tts 共用，避免在两个模块里重复实现）---- */
+    bytesToBase64(bytes) {
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(bin);
+    },
+    /* 文本 → UTF-8 → base64（传给 PowerShell 解析文本/错误信息） */
+    utf8ToBase64(str) {
+      return this.bytesToBase64(new TextEncoder().encode(String(str == null ? '' : str)));
+    },
+    base64ToBytes(b64) {
+      const bin = atob(String(b64 || '').trim());
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    },
+    base64ToText(b64) {
+      if (!b64) return '';
+      try { return new TextDecoder('utf-8').decode(this.base64ToBytes(b64)); }
+      catch (e) { return ''; }
+    },
+    /* PowerShell -EncodedCommand 要求 UTF-16LE 编码 */
+    encodePowerShell(script) {
+      const s = String(script == null ? '' : script);
+      const bytes = new Uint8Array(s.length * 2);
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        bytes[i * 2] = c & 0xff;
+        bytes[i * 2 + 1] = c >> 8;
+      }
+      return this.bytesToBase64(bytes);
+    }
   };
 })();
 
@@ -6045,36 +6070,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const $ = id => document.getElementById(id);
   const MAX = 500;
 
-  function bytesToBase64(bytes) {
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  }
-  function textToBase64(str) {
-    return bytesToBase64(new TextEncoder().encode(str));
-  }
-  function base64ToText(b64) {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  }
-  function base64ToBytes(b64) {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-  /* PowerShell -EncodedCommand 需要 UTF-16LE */
-  function encodePowerShell(script) {
-    const bytes = [];
-    for (let i = 0; i < script.length; i++) {
-      const code = script.charCodeAt(i);
-      bytes.push(code & 0xff, code >> 8);
-    }
-    return bytesToBase64(bytes);
-  }
-
   /* 在 WAV 首尾补静音：Windows 语音包给出的音频开头极短，
      播放器首次加载/启动的延迟会吃掉开头一两个字，补静音可保证吐字完整 */
   function padWav(bytes, leadMs, tailMs) {
@@ -6155,7 +6150,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     },
 
     async runPowerShell(script) {
-      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + encodePowerShell(script);
+      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + u.encodePowerShell(script);
       const pending = u.tauriInvoke('run_command', { command });
       if (!pending) throw new Error('未检测到桌面运行环境（请使用 PakePlus 打包版）');
       const result = await pending;
@@ -6198,7 +6193,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       try {
         const out = await this.runPowerShell(this.voicesScript());
         const b64 = this.pickBase64(out);
-        const list = b64 ? JSON.parse(base64ToText(b64)) : [];
+        const list = b64 ? JSON.parse(u.base64ToText(b64)) : [];
         this.voices = (Array.isArray(list) ? list : [list]).filter(v => v && v.id && this.isOfflineMandarin(v));
         this.renderVoices();
         this.loaded = true;
@@ -6241,9 +6236,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       const engine = opt.engine === 'winrt' ? 'winrt' : 'sapi';
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + textToBase64(opt.text) + "'))",
-        "$voiceId = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + textToBase64(opt.voiceId) + "'))",
-        "$name = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + textToBase64(opt.name) + "'))",
+        "$text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.text) + "'))",
+        "$voiceId = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.voiceId) + "'))",
+        "$name = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.name) + "'))",
         "$path = Join-Path $env:TEMP $name",
         "if ('" + engine + "' -eq 'winrt') {",
         "  Add-Type -AssemblyName System.Runtime.WindowsRuntime",
@@ -6382,7 +6377,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         }));
         const b64 = this.pickBase64(out);
         if (!b64) throw new Error('语音引擎未返回音频数据，请检查系统语音包是否可用');
-        const bytes = base64ToBytes(b64);
+        const bytes = u.base64ToBytes(b64);
         if (bytes.length < 64 || String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF') {
           throw new Error('返回的音频格式异常');
         }
@@ -6474,86 +6469,56 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 /* 四川专用视频线编 — 语音转文字（实时语音识别）
  *
  * 识别方案（离线优先，与「文字配音」使用同一套 Windows 系统本地语音引擎）：
- *   1. 打包版（PakePlus / Tauri）：调用 Windows 自带离线语音识别引擎
- *      System.Speech.Recognition.SpeechRecognitionEngine（SAPI，zh-CN），
- *      完全本地运行、不需要联网。做法类似配音：通过 PowerShell 调用系统语音组件。
- *      采用「分段识别」：每次识别约 6 秒，结果逐段追加到文本框，实现近似实时。
- *      需要系统中安装「中文（简体）语音识别」包（设置 → 时间和语言 → 语音）。
+ *   1. 打包版（PakePlus / Tauri）：调用 Windows 自带离线语音识别引擎，完全本地、不联网。
+ *      优先现代引擎 Windows.Media.SpeechRecognition（WinRT，准确率高）；
+ *      若本机缺少 WinMetadata（如精简系统缺 Windows.winmd），自动降级到
+ *      System.Speech.Recognition.SpeechRecognitionEngine（SAPI5，zh-CN）。
  *   2. 浏览器网页版：退回到浏览器内置 Web Speech API（多数 Chromium 构建走云端，需联网）。
- *      面板会明确标注当前使用的是「离线识别」还是「在线识别」。
  *
- * 与「录像」联动：开始录像时若勾选了「录像时自动转写」，会自动启动识别；
- * 结束录像时自动停止。两条链路各自独立获取麦克风，互不干扰。
+ * 【关键架构：长驻进程 + 文件桥实时流式输出】
+ *   旧方案每 8~10 秒才让 PowerShell 一次性返回整段结果，导致：
+ *     - 说完好几句才一次性蹦出几个字（体感卡顿）；
+ *     - 跨窗口边界的句子被 RecognizeAsyncCancel 截断（错字、漏字）。
+ *   新方案启动一个常驻 PowerShell 识别进程，每识别完一句就立刻写入
+ *   %TEMP%\fc-stt-out.txt；前端以自适应间隔轮询该文件，把新句子实时追加到文本框。
+ *   停止时创建 fc-stt.stop 标志文件并按 PID 结束进程，句子不再被截断。
+ *
+ * 与「录像」联动：开始录像时若勾选了「录像时自动转写」，自动启动；结束录像自动停止。
+ * 两条链路各自独立获取麦克风，互不干扰。
  */
 (function () {
   const FC = window.FC, u = FC.u, store = FC.store;
   const $ = id => document.getElementById(id);
 
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  /* Tauri 的 API 可能以两种方式注入：
-     开启 withGlobalTauri 时为 window.__TAURI__.core.invoke；
-     Pake / PakePlus 默认只暴露底层 window.__TAURI_INTERNALS__.invoke。
-     统一交给 u.tauriReady / u.tauriInvoke，且必须实时检测，不能缓存成常量。 */
-  function isTauriReady() {
-    return u.tauriReady();
-  }
-  // 每段识别时长上限（秒）：同时作为单次 Recognize 的超时。
-  // 必须足够长（≥8s），让引擎能在句间静音处自然断句、返回完整句子；
-  // 过短会把长句打断丢弃（此前 1s 超时就导致准确率只有 5%）。
-  const CHUNK_SEC = 8;
-  // SAPI 旧引擎：连续异步识别窗口（秒），窗口内实时收集结果，窗口结束一次性返回
-  const LEGACY_SEC = 10;
-
-  function fmtClock(sec) {
-    sec = Math.max(0, Math.floor(sec));
-    const m = String(Math.floor(sec / 60)).padStart(2, '0');
-    const s = String(sec % 60).padStart(2, '0');
-    return m + ':' + s;
-  }
-
-  /* ---------- PowerShell 调用（与 tts.js 相同机制） ---------- */
-  function bytesToBase64(bytes) {
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  }
-  /* PowerShell -EncodedCommand 需要 UTF-16LE */
-  function encodePowerShell(script) {
-    const bytes = [];
-    for (let i = 0; i < script.length; i++) {
-      const code = script.charCodeAt(i);
-      bytes.push(code & 0xff, code >> 8);
-    }
-    return bytesToBase64(bytes);
-  }
-  function base64ToText(b64) {
-    if (!b64) return '';
-    try {
-      const bin = atob(b64.trim());
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return new TextDecoder().decode(bytes);
-    } catch (e) { return ''; }
-  }
+  /* 轮询间隔：有新内容时 800ms（跟手），连续 3 次无新内容后退避到 1800ms（省电省 CPU）。
+     这里的轮询只是读一个几 KB 的文本文件，单次极快，且自适应退避，不会造成卡顿。 */
+  const POLL_ACTIVE = 800;
+  const POLL_IDLE = 1800;
+  const IDLE_BACKOFF_AFTER = 3;
 
   const stt = FC.stt = {
     rec: null,
     listening: false,
     _shouldListen: false,   // 期望状态：用于 Web Speech onend 自动重启
-    _offlineBusy: false,    // 离线识别循环是否在运行（防重入）
-    _engine: 'modern',      // 离线识别引擎：优先 'modern'(WinRT 现代，准确率高)；失败自动降级 'legacy'(SAPI5)
-    finalText: '',          // 已确认的最终文本（含换行）
+    _engineActive: null,    // 'modern' | 'legacy' | 'web'（实际正在用的引擎）
+    finalText: '',
     interimText: '',        // 浏览器在线识别的临时文本
     segments: [],           // { text, t } 用于带时间戳导出
     _startTs: 0,
     autoWithRec: true,      // 录像时自动转写（可在面板关闭）
+    _offlineHinted: false,
 
-    /* 是否有可用的离线识别（打包版 + PowerShell 权限），实时检测 */
-    hasOffline() {
-      return isTauriReady();
-    },
+    /* 运行时状态 */
+    _workerPromise: null,
+    _pollTimer: null,
+    _polling: false,
+    _lineOffset: 0,
+    _idlePolls: 0,
 
-    /* 轮询等待 Tauri 就绪，避免因 core 异步挂载导致误判 */
+    /* 是否有可用的离线识别（打包版 + PowerShell 权限），实时检测（不缓存） */
+    hasOffline() { return u.tauriReady(); },
+
     async waitReady(maxMs = 2500) {
       if (this.hasOffline()) return true;
       const t0 = Date.now();
@@ -6566,13 +6531,29 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     available() { return this.hasOffline() || !!SR; },
 
+    /* ---------- PowerShell 调用 ---------- */
+    async invokePowerShell(script) {
+      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
+        + u.encodePowerShell(script);
+      const pending = u.tauriInvoke('run_command', { command });
+      if (!pending) throw new Error('未检测到桌面运行环境');
+      const result = await pending;
+      if (typeof result === 'string') return result;
+      if (result && typeof result === 'object') {
+        const code = result.code == null ? 0 : result.code;
+        if (code !== 0) throw new Error(String(result.stderr || ('PowerShell 执行失败（退出码 ' + code + '）')).trim());
+        return String(result.stdout == null ? (result.output || '') : result.stdout);
+      }
+      return String(result == null ? '' : result);
+    },
+
     /* 导出为 txt：带 BOM 头保证 Windows 记事本正确显示中文 */
     exportTxt(withTs) {
       const text = (this.finalText || '').trim();
       if (!text) { u.toast('暂无转写内容可导出', 'info'); return; }
       let body;
       if (withTs && this.segments.length) {
-        body = this.segments.map(s => '[' + fmtClock(s.t) + '] ' + s.text).join('\n');
+        body = this.segments.map(s => '[' + u.fmtClock(s.t) + '] ' + s.text).join('\n');
       } else {
         body = text;
       }
@@ -6598,22 +6579,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       const dur = Math.max(8, Math.min(300, lines.length * 2.2));
       const item = store.baseItem('subtitle', store.playhead, dur, '语音转文字');
       Object.assign(item, {
-        text: lines.join('\n'),
-        lines,
-        mode: 'static',
-        fontFamily: store.FONTS[0].value,
-        fontSize: 46,
-        color: '#ffffff',
-        align: 'center',
-        x: 50,
-        y: 80,
-        opacity: 1,
-        lineHeight: 1.7,
-        bgEnabled: true,
-        bgColor: '#000000',
-        bgOpacity: 0.55,
-        letterSpacing: 0,
-        marqueeSpeed: 0.5
+        text: lines.join('\n'), lines, mode: 'static',
+        fontFamily: store.FONTS[0].value, fontSize: 46, color: '#ffffff', align: 'center',
+        x: 50, y: 80, opacity: 1, lineHeight: 1.7,
+        bgEnabled: true, bgColor: '#000000', bgOpacity: 0.55,
+        letterSpacing: 0, marqueeSpeed: 0.5
       });
       store.insert('subtitle', item);
       u.toast('转写内容已加入字幕轨', 'success', 2000);
@@ -6623,263 +6593,327 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       this.finalText = '';
       this.interimText = '';
       this.segments = [];
+      this._startTs = this.listening ? Date.now() : 0;
       this.render();
     },
 
-    async invokePowerShell(script) {
-      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + encodePowerShell(script);
-      const pending = u.tauriInvoke('run_command', { command });
-      if (!pending) throw new Error('未检测到桌面运行环境');
-      const result = await pending;
-      if (typeof result === 'string') return result;
-      if (result && typeof result === 'object') {
-        const code = result.code == null ? 0 : result.code;
-        if (code !== 0) throw new Error(String(result.stderr || ('PowerShell 执行失败（退出码 ' + code + '）')).trim());
-        return String(result.stdout == null ? (result.output || '') : result.stdout);
-      }
-      return String(result == null ? '' : result);
+    /* =====================================================================
+     *  离线流式识别：长驻进程写文件，前端轮询读新行
+     * ===================================================================== */
+
+    /* 清理上一轮残留：杀掉孤儿进程、清空输出与停止标志文件 */
+    _resetScript() {
+      return `
+$pidf = Join-Path $env:TEMP 'fc-stt.pid'
+if (Test-Path -LiteralPath $pidf) {
+  $id = Get-Content -LiteralPath $pidf -ErrorAction SilentlyContinue
+  if ($id) { try { Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue } catch {} }
+  Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-out.txt') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt.stop') -Force -ErrorAction SilentlyContinue
+`;
     },
 
-    /* Windows 离线识别脚本：监听默认麦克风，识别约 CHUNK_SEC 秒，
-     * 输出 'R:<base64(UTF8 文本)>'；出错输出 'E:<base64(错误信息)>'。
-     * 用 [char]10 拼行，避免在 JS 字符串里处理 PowerShell 反引号转义。 */
-    offlineScript() {
-      return [
-        "$ErrorActionPreference = 'Stop'",
-        'try {',
-        '  Add-Type -AssemblyName System.Speech',
-        "  $ci = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')",
-        '  $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci',
-        '  $eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))',
-        '  $eng.SetInputToDefaultAudioDevice()',
-        '} catch {',
-        "  'E:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.Exception.Message));",
-        '  exit',
-        '}',
-        '$out = New-Object System.Collections.ArrayList',
-        // 改用 SAPI 连续异步识别：引擎在句间静音处自然断句，不会因单次 Recognize 超时
-        // 丢弃正在说的长句（这是之前“说 100 字只出 10 个字”的主要原因）。
-        '$bag = New-Object System.Collections.ArrayList',
-        '$evt = Register-ObjectEvent -InputObject $eng -EventName SpeechRecognized -Action {',
-        '  $r = $EventArgs.Result',
-        '  if ($r -ne $null -and $r.Text) { [void]$Event.MessageData.Add($r.Text) }',
-        '} -MessageData $bag',
-        'try { $eng.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple) } catch { }',
-        'Start-Sleep -Seconds ' + LEGACY_SEC,
-        'try { $eng.RecognizeAsyncCancel() } catch { }',
-        'Start-Sleep -Milliseconds 200',
-        'try { Unregister-Event -SourceIdentifier $evt.Name -ErrorAction SilentlyContinue } catch { }',
-        'foreach ($line in $bag) { [void]$out.Add([string]$line) }',
-        'try { $eng.Dispose() } catch {}',
-        "  'R:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($out -join [char]10)))"
-      ].join('\n');
+    /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险 */
+    _stopScript() {
+      return `
+'' | Set-Content -LiteralPath (Join-Path $env:TEMP 'fc-stt.stop') -Encoding ASCII -ErrorAction SilentlyContinue
+$pidf = Join-Path $env:TEMP 'fc-stt.pid'
+if (Test-Path -LiteralPath $pidf) {
+  $id = Get-Content -LiteralPath $pidf -ErrorAction SilentlyContinue
+  if ($id) { try { Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue } catch {} }
+  Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue
+}
+`;
     },
 
-    /* Windows 现代离线识别（Windows.Media.SpeechRecognition / WinRT）。
-     * 准确率远高于 System.Speech（SAPI5）；关闭系统「联机语音识别」后纯离线。
-     * 实现方式：PowerShell 内联编译一段 C#（Add-Type）再调用 WinRT。
-     * 原因：PowerShell 对 WinRT 投影不完整（Constraints 只得到 System.__ComObject，
-     * 无法调用 Add/Append），而 C# 有完整投影，Constraints.Add 是标准写法。
-     * 编译产物缓存到 %TEMP%\fc-stt-r6.dll，之后每段直接加载，不重复编译。
-     * 输出 'R:<base64>' / 出错 'E:<base64>'。 */
-    offlineScriptModern() {
+    /* 读取输出文件中从第 n 行起的新内容（UTF-8）。无新内容或文件被锁时返回空。 */
+    _pollScript(n) {
+      return `
+$p = Join-Path $env:TEMP 'fc-stt-out.txt'
+if (-not (Test-Path -LiteralPath $p)) { exit }
+try {
+  $all = [System.IO.File]::ReadAllLines($p, [System.Text.Encoding]::UTF8)
+  if (${n} -lt $all.Length) { $all[${n}..($all.Length - 1)] -join [string][char]10 }
+} catch {}
+`;
+    },
+
+    /* 现代引擎用的 C# 源码（流式：每识别一句立刻写文件，直到出现停止标志文件）。
+       注意：用数组 join 生成，避免在 JS 模板字符串里出现 PowerShell 反引号转义问题。 */
+    _csharpSource() {
       return [
-        "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r11'",
-        'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r11.dll'",
-        'try {',
-        '  if (-not (Test-Path $dll)) {',
-        '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
-        '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
-        "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
-        "    $cs = Join-Path $env:TEMP 'fc-stt-r11.cs'",
-        "    $src = @'",
         'using System;',
+        'using System.IO;',
         'using System.Text;',
         'using Windows.Globalization;',
         'using Windows.Media.SpeechRecognition;',
         'public static class FcStt {',
-        '  static string Msg(Exception ex) {',
-        '    while (ex is AggregateException && ex.InnerException != null) ex = ex.InnerException;',
+        '  static string Unwrap(Exception ex) {',
+        '    while ((ex is AggregateException) && ex.InnerException != null) ex = ex.InnerException;',
         '    return ex.GetType().Name + ": " + ex.Message;',
         '  }',
-        '  public static string Run(int seconds) {',
-        '    string errs = "";',
+        '  public static string Run(string outFile, string stopFile) {',
+        '    UTF8Encoding enc = new UTF8Encoding(false);',
         '    string[] tags = new string[] { "zh-CN", "" };',
         '    for (int i = 0; i < tags.Length; i++) {',
-        '      string tag = tags[i];',
-        '      string name = (tag.Length > 0) ? tag : "default";',
         '      SpeechRecognizer rec = null;',
-        '      StringBuilder sb = new StringBuilder();',
-        '      string recErr = "";',
         '      try {',
-        '        rec = (tag.Length > 0) ? new SpeechRecognizer(new Language(tag)) : new SpeechRecognizer();',
+        '        rec = (tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
         '        rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
-        '        var comp = rec.CompileConstraintsAsync().AsTask();',
-        '        if (!comp.Wait(8000)) { errs += name + ": compile timeout; "; continue; }',
-        '        if (comp.Result.Status != SpeechRecognitionResultStatus.Success) { errs += name + ": " + comp.Result.Status + "; "; continue; }',
-        '        DateTime deadline = DateTime.UtcNow.AddSeconds(seconds);',
-        '        while (DateTime.UtcNow < deadline) {',
+        '        var ct = rec.CompileConstraintsAsync().AsTask();',
+        '        if (!ct.Wait(8000) || ct.Result.Status != SpeechRecognitionResultStatus.Success) { if (rec != null) rec.Dispose(); continue; }',
+        '        while (!File.Exists(stopFile)) {',
+        '          string txt = null;',
         '          try {',
         '            var t = rec.RecognizeAsync().AsTask();',
-        '            if (!t.Wait(12000)) break;',
-        '            var r = t.Result;',
-        '            if (r != null && !String.IsNullOrEmpty(r.Text)) sb.AppendLine(r.Text);',
-        '          } catch (Exception ex) { recErr = Msg(ex); break; }',
+        '            if (t.Wait(7000) && t.Result != null) txt = t.Result.Text;',
+        '          } catch (Exception ex) {',
+        '            try { File.AppendAllText(outFile, "ERR:[r12] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '            continue;',
+        '          }',
+        '          if (!string.IsNullOrEmpty(txt)) {',
+        '            try { File.AppendAllText(outFile, txt + "\\n", enc); } catch {}',
+        '          }',
         '        }',
-        '        if (sb.Length == 0 && recErr.Length > 0) { errs += name + ": " + recErr + "; "; continue; }',
-        '        return "R:" + sb.ToString();',
+        '        if (rec != null) { try { rec.Dispose(); } catch {} }',
+        '        return "ok";',
         '      } catch (Exception ex) {',
-        '        errs += name + ": " + Msg(ex) + "; ";',
-        '      } finally {',
-        '        if (rec != null) { try { rec.Dispose(); } catch { } }',
+        '        try { File.AppendAllText(outFile, "ERR:[r12] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '        if (rec != null) { try { rec.Dispose(); } catch {} }',
         '      }',
         '    }',
-        '    return "E:" + errs;',
+        '    return "fail";',
         '  }',
-        '}',
-        "'@",
-        '    Set-Content -Path $cs -Value $src -Encoding UTF8',
-        "    $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'",
-        "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
-        "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
-        '    $refs = @($rtRef, (Join-Path $wm "Windows.winmd"), (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd")) | Where-Object { Test-Path $_ }',
-        // winmd 内的类型依赖 System.Runtime 等“外观程序集”（Facades），csc 不会自动引用，
-        // 否则报 CS0012。这里按程序集名自动到 GAC / Facades / 运行时目录查找。
-        '    function Resolve-Ref([string]$name) {',
-        '      $cands = @()',
-        '      $gac = Join-Path $env:WINDIR ("Microsoft.NET/assembly/GAC_MSIL/" + $name)',
-        '      if (Test-Path $gac) { $cands += @(Get-ChildItem -Path $gac -Recurse -Filter ($name + ".dll") -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }',
-        '      foreach ($d in @("Microsoft.NET/Framework64/v4.0.30319/Facades", "Microsoft.NET/Framework/v4.0.30319/Facades", "Microsoft.NET/Framework64/v4.0.30319", "Microsoft.NET/Framework/v4.0.30319")) {',
-        '        $p = Join-Path $env:WINDIR ($d + "/" + $name + ".dll")',
-        '        if (Test-Path $p) { $cands += $p }',
-        '      }',
-        '      return ($cands | Select-Object -First 1)',
-        '    }',
-        "    $cscBase = @('/nologo','/target:library','/platform:anycpu',\"/out:$dll\", $cs)",
-        '    $refArgs = @()',
-        '    foreach ($r in $refs) { $refArgs += "/reference:$r" }',
-        '    $out = $null',
-        '    for ($attempt = 0; $attempt -lt 6; $attempt++) {',
-        '      $out = & $csc ($cscBase + $refArgs) 2>&1',
-        '      if ($LASTEXITCODE -eq 0) { break }',
-        '      $missing = @()',
-        '      foreach ($line in $out) {',
-        '        $s = [string]$line',
-        "        if ($s -match 'CS0012' -and $s -match '[\\u201c\"]([A-Za-z0-9_.]+),') { $missing += $Matches[1] }",
-        '      }',
-        '      if ($missing.Count -eq 0) { break }',
-        '      $added = $false',
-        '      foreach ($m in ($missing | Select-Object -Unique)) {',
-        '        $p = Resolve-Ref $m',
-        '        if ($p) { $refArgs += "/reference:$p"; $added = $true }',
-        '      }',
-        '      if (-not $added) { break }',
-        '    }',
-        "    if ($LASTEXITCODE -ne 0) { throw ('csc 编译失败：' + ((@($out) | ForEach-Object { [string]$_ }) -join ' ')) }",
-        '  }',
-        '  Add-Type -Path $dll',
-        '} catch {',
-        "  EmitErr('C# 引擎准备失败：' + $_.Exception.Message);",
-        '  exit',
-        '}',
-        'try { $res = [FcStt]::Run(' + CHUNK_SEC + ') } catch { EmitErr("调用失败：" + $_.Exception.Message); exit }',
-        "if ($res.StartsWith('E:')) { EmitErr($res.Substring(2)); exit }",
-        "  'R:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($res.Substring(2)))"
+        '}'
       ].join('\n');
     },
 
-    /* ---------- 离线识别主循环 ---------- */
-    async _runOffline() {
-      if (this._offlineBusy) return;
-      this._offlineBusy = true;
+    /* 长驻识别进程脚本：先尝试现代引擎（仅需 Windows.Media.winmd），失败自动降级 SAPI。
+       每行输出一种：ENG:<engine>（状态，不进文本）/ ERR:<msg>（致命错误）/ 正常句子。 */
+    _workerScript() {
+      const cs = this._csharpSource();
+      return `
+$ErrorActionPreference = 'Stop'
+$script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
+$script:stop = Join-Path $env:TEMP 'fc-stt.stop'
+$pidf        = Join-Path $env:TEMP 'fc-stt.pid'
+$nl          = [string][char]10
+$utf8        = New-Object System.Text.UTF8Encoding($false)
+try { [System.IO.File]::WriteAllText($script:out, '', $utf8) } catch {}
+if (Test-Path -LiteralPath $script:stop) { try { Remove-Item -LiteralPath $script:stop -Force } catch {} }
+try { [System.IO.File]::WriteAllText($pidf, [string]$PID, [System.Text.Encoding]::ASCII) } catch {}
+
+function emit($s) {
+  if ($null -eq $s) { return }
+  try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } catch {}
+}
+
+# 现代引擎门槛：只需 Windows.Media.winmd（语音类型所在元数据）。
+# 不再要求聚合的 Windows.winmd —— 很多精简系统缺它，但并不影响现代引擎编译运行。
+$wmDir   = Join-Path $env:WINDIR 'System32\\WinMetadata'
+$useModern = Test-Path -LiteralPath (Join-Path $wmDir 'Windows.Media.winmd')
+
+if ($useModern) {
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location
+    $dll = Join-Path $env:TEMP 'fc-stt-r12.dll'
+    if (-not (Test-Path -LiteralPath $dll)) {
+      $csPath = Join-Path $env:TEMP 'fc-stt-r12.cs'
+      $src = @'
+${cs}
+'@
+      [System.IO.File]::WriteAllText($csPath, $src, $utf8)
+      $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
+      if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }
+      if (-not (Test-Path $csc)) { throw 'csc.exe not found' }
+      $refs = @($rtRef, (Join-Path $wmDir 'Windows.winmd'), (Join-Path $wmDir 'Windows.Foundation.winmd'), (Join-Path $wmDir 'Windows.Media.winmd'), (Join-Path $wmDir 'Windows.Globalization.winmd')) | Where-Object { Test-Path $_ }
+      function Resolve-Ref([string]$name) {
+        $cands = @()
+        $gac = Join-Path $env:WINDIR ('Microsoft.NET/assembly/GAC_MSIL/' + $name)
+        if (Test-Path $gac) { $cands += @(Get-ChildItem -Path $gac -Recurse -Filter ($name + '.dll') -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
+        foreach ($d in @('Microsoft.NET/Framework64/v4.0.30319/Facades', 'Microsoft.NET/Framework/v4.0.30319/Facades', 'Microsoft.NET/Framework64/v4.0.30319', 'Microsoft.NET/Framework/v4.0.30319')) {
+          $p = Join-Path $env:WINDIR ($d + '/' + $name + '.dll')
+          if (Test-Path $p) { $cands += $p }
+        }
+        return ($cands | Select-Object -First 1)
+      }
+      $cscBase = @('/nologo','/target:library','/platform:anycpu','/out:' + $dll, $csPath)
+      $refArgs = @()
+      foreach ($r in $refs) { $refArgs += '/reference:' + $r }
+      $cout = $null
+      for ($attempt = 0; $attempt -lt 6; $attempt++) {
+        $cout = & $csc ($cscBase + $refArgs) 2>&1
+        if ($LASTEXITCODE -eq 0) { break }
+        $missing = @()
+        foreach ($line in $cout) {
+          $s = [string]$line
+          if ($s -match 'CS0012' -and $s -match '[\\u201c"]([A-Za-z0-9_.]+),') { $missing += $Matches[1] }
+        }
+        if ($missing.Count -eq 0) { break }
+        $added = $false
+        foreach ($m in ($missing | Select-Object -Unique)) {
+          $p = Resolve-Ref $m
+          if ($p) { $refArgs += '/reference:' + $p; $added = $true }
+        }
+        if (-not $added) { break }
+      }
+      if ($LASTEXITCODE -ne 0) { throw ('csc: ' + ((@($cout) | ForEach-Object { [string]$_ }) -join ' ')) }
+    }
+    Add-Type -Path $dll
+    emit 'ENG:modern'
+    $res = [FcStt]::Run($script:out, $script:stop)
+    if ($res -eq 'ok') { exit 0 }
+    # 'fail' 或异常：落到下方 SAPI
+  } catch {
+    emit ('ERR:[r12] ' + $_.Exception.Message)
+  }
+}
+
+# ---- SAPI5 连续识别（离线，流式）：句间静音处自然断句，句子完整不被截断 ----
+emit 'ENG:legacy'
+try {
+  Add-Type -AssemblyName System.Speech
+  $ci = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')
+  $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci
+  $eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+  $eng.SetInputToDefaultAudioDevice()
+} catch {
+  emit ('ERR:init ' + $_.Exception.Message)
+  exit 1
+}
+$bag = @{ out = $script:out; enc = $utf8; nl = $nl }
+$script:evt = Register-ObjectEvent -InputObject $eng -EventName SpeechRecognized -Action {
+  $r = $EventArgs.Result
+  if ($r -ne $null -and $r.Text) {
+    try { [System.IO.File]::AppendAllText($Event.MessageData.out, ($r.Text + $Event.MessageData.nl), $Event.MessageData.enc) } catch {}
+  }
+} -MessageData $bag
+try { $eng.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple) } catch {
+  emit ('ERR:start ' + $_.Exception.Message)
+  exit 1
+}
+while (-not (Test-Path -LiteralPath $script:stop)) {
+  Start-Sleep -Milliseconds 250
+}
+try { $eng.RecognizeAsyncCancel() } catch {}
+Start-Sleep -Milliseconds 200
+try { Unregister-Event -SourceIdentifier $script:evt.Name -ErrorAction SilentlyContinue } catch {}
+try { $eng.Dispose() } catch {}
+exit 0
+`;
+    },
+
+    async _startOffline() {
       this.listening = true;
+      this._idlePolls = 0;
+      this._lineOffset = 0;
+      this._polling = false;
+      this._engineActive = null;
       this.clearErr();
-      const t0 = Date.now();
-      this._startTs = t0;
-      // 首次使用现代引擎时，提示一次：为保证纯离线，请关闭系统「联机语音识别」
+      this._startTs = Date.now();
+      this.syncBtn();
+      // 先清理上一轮残留（杀孤儿进程 + 清空文件），忽略失败
+      try { await this.invokePowerShell(this._resetScript()); } catch (e) {}
+      this.setStatus('正在启动离线识别…', 'ok');
+      // 启动长驻识别进程（不 await：它会一直跑到停止）
+      this._workerPromise = this.invokePowerShell(this._workerScript()).then(
+        () => { if (this.listening) this._handleWorkerExit(); },
+        (err) => { if (this.listening) this._handleWorkerExit((err && err.message) || String(err)); }
+      );
+      // 开始轮询输出文件
+      this._pollTimer = setTimeout(() => this._poll(), 500);
       if (!this._offlineHinted) {
         this._offlineHinted = true;
-        if (this._engine === 'modern') {
-          u.toast('为保证离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 6000);
-        }
+        u.toast('为保证纯离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 5000);
       }
-      this.setStatus(this._engine === 'modern'
-        ? '正在使用 Windows 现代语音识别…请开始讲话（句间停顿会自动断句）'
-        : '正在使用 Windows 本地语音识别（离线）…请开始讲话，句间停顿会自动断句', 'ok');
-      this.syncBtn();
-      // 现代引擎依赖系统 WinMetadata（尤其 Windows.winmd）。若本机缺失，
-      // 直接使用连续识别的本地引擎并说明原因，避免每次启动都刷编译错误。
-      if (this._engine === 'modern' && !this._metaChecked) {
-        this._metaChecked = true;
-        try {
-          const chk = await this.invokePowerShell("$w = Join-Path $env:WINDIR 'System32/WinMetadata'; 'W=' + (Test-Path (Join-Path $w 'Windows.winmd')) + ';M=' + (Test-Path (Join-Path $w 'Windows.Media.winmd'))");
-          if (/W=False/i.test(chk) || /M=False/i.test(chk)) {
-            this._engine = 'legacy';
-            this.setStatus('系统缺少 Windows.winmd（WinMetadata 不完整），已使用本地连续识别引擎（离线）。', 'ok');
-            u.toast('本机缺少 Windows.winmd，已使用本地连续识别（离线，准确率略低于现代引擎）。', 'info', 6000);
-          }
-        } catch (e) {}
-      }
-      let errCount = 0;
-      let downgraded = false;
-      while (this.listening) {
-        const script = (this._engine === 'legacy') ? this.offlineScript() : this.offlineScriptModern();
-        let out;
-        try {
-          out = await this.invokePowerShell(script);
-          errCount = 0;
-        } catch (err) {
-          errCount++;
-          if (errCount >= 2) {
-            this.listening = false;
-            u.toast('语音识别调用失败：' + ((err && err.message) || err) + '（请在 PakePlus 中允许 run_command）', 'error', 5000);
-            this.setStatus('离线识别调用失败：' + ((err && err.message) || err), 'error');
-            break;
-          }
-          continue;
-        }
-        const lines = String(out || '').split(/\r?\n/);
-        let payload = '';
-        for (let i = lines.length - 1; i >= 0; i--) {
-          const s = lines[i].trim();
-          if (s.indexOf('R:') === 0 || s.indexOf('E:') === 0) { payload = s; break; }
-        }
-        if (!payload) continue;
-        if (payload.indexOf('E:') === 0) {
-          const emsg = base64ToText(payload.slice(2));
-          // 现代引擎失败：自动降级到本地 SAPI 识别（句间自然断句，准确率正常）
-          if (this._engine === 'modern' && !downgraded) {
-            downgraded = true;
-            this._engine = 'legacy';
-            u.toast('现代识别引擎不可用，已切换到本地 SAPI 识别（离线）。', 'info', 5000);
-            this.setStatus('已改用本地 SAPI 识别。现代引擎不可用原因：' + emsg, 'error');
-            continue;
-          }
-          // 本地 SAPI 识别失败：多为未安装中文语音识别器
-          this.listening = false;
-          u.toast('语音识别不可用，原因见面板提示。', 'error', 6000);
-          this.setStatus('离线识别不可用：' + emsg + '\n（若提示缺少 Windows.winmd 或 zh-CN 识别器，请安装系统中文语音识别组件；不影响本地连续识别）', 'error');
-          break;
-        }
-        const txt = base64ToText(payload.slice(2)).trim();
-        if (txt) {
-          this.finalText += (this.finalText ? '\n' : '') + txt;
-          this.segments.push({ text: txt, t: (Date.now() - t0) / 1000 });
-          this.render();
-        }
-      }
-      this._offlineBusy = false;
+    },
+
+    /* worker 在仍应聆听时意外退出（崩溃/被系统杀），优雅收尾 */
+    _handleWorkerExit(errMsg) {
+      this._stopPolling();
       this.listening = false;
-      this.interimText = '';
-      this.syncBtn();
-      this.render();
-      if (!this.finalText.trim()) {
-        this.setStatus('已停止。未识别到语音，请确认麦克风可用、环境安静后重试。', '');
+      this._engineActive = null;
+      if (errMsg) {
+        this.setStatus('离线识别已退出：' + errMsg + '（请在 PakePlus 中允许 run_command）', 'error');
+        u.toast('语音识别已退出：' + errMsg, 'error', 5000);
+      } else if (!this.finalText.trim()) {
+        this.setStatus('识别已结束，未识别到内容。请确认麦克风可用、环境安静。', '');
       } else {
         this.setStatus('已停止转写。', '');
       }
+      this.syncBtn();
+      this.render();
+    },
+
+    _stopPolling() {
+      if (this._pollTimer) { clearTimeout(this._pollTimer); this._pollTimer = null; }
+    },
+
+    async _readChunk() {
+      try { return String((await this.invokePowerShell(this._pollScript(this._lineOffset))) || ''); }
+      catch (e) { return ''; }
+    },
+
+    /* 处理一批新行：ENG/ERR 为控制行，其余为识别出的句子 */
+    _applyChunk(chunk) {
+      let got = false;
+      const lines = String(chunk || '').split(/\r?\n/);
+      for (const raw of lines) {
+        const ln = raw.replace(/\r$/, '');
+        if (!ln) continue;
+        if (ln.indexOf('ENG:') === 0) { this._onEngine(ln.slice(4)); continue; }
+        if (ln.indexOf('ERR:') === 0) { this._onFatal(ln.slice(4)); continue; }
+        const clean = ln.trim();
+        if (!clean) continue;
+        if (this.finalText) this.finalText += '\n';
+        this.finalText += clean;
+        this.segments.push({ text: clean, t: this._startTs ? (Date.now() - this._startTs) / 1000 : 0 });
+        got = true;
+      }
+      this._lineOffset += lines.length;
+      return got;
+    },
+
+    async _poll() {
+      if (!this.listening || this._polling) return;
+      this._polling = true;
+      let got = false;
+      try { got = await this._applyChunk(await this._readChunk()); } catch (e) {}
+      this._polling = false;
+      if (!this.listening) return;
+      if (got) { this._idlePolls = 0; this.render(); }
+      else { this._idlePolls++; }
+      const delay = this._idlePolls >= IDLE_BACKOFF_AFTER ? POLL_IDLE : POLL_ACTIVE;
+      this._pollTimer = setTimeout(() => this._poll(), delay);
+    },
+
+    async _flushRead() {
+      try { await this._applyChunk(await this._readChunk()); } catch (e) {}
+      if (this.finalText) this.render();
+    },
+
+    _onEngine(name) {
+      this._engineActive = name;
+      const labels = {
+        modern: 'Windows 现代语音识别（离线）',
+        legacy: 'Windows 本地连续识别（离线 · SAPI）'
+      };
+      this.setStatus('正在聆听… · ' + (labels[name] || name), 'ok');
+    },
+
+    _onFatal(msg) {
+      if (!this.listening) return;
+      this.listening = false;
+      this._stopPolling();
+      this._engineActive = null;
+      this.setStatus('识别出错：' + msg, 'error');
+      u.toast('语音识别出错：' + msg, 'error', 6000);
+      this.syncBtn();
+      // 结束 worker
+      this.invokePowerShell(this._stopScript()).catch(() => {});
     },
 
     /* ---------- 浏览器在线识别（回退） ---------- */
@@ -6898,7 +6932,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
             if (r.isFinal) {
               if (txt) {
                 const clean = txt.replace(/\s+$/g, '');
-                this.finalText += (this.finalText ? '\n' : '') + clean;
+                if (this.finalText) this.finalText += '\n';
+                this.finalText += clean;
                 this.segments.push({ text: clean, t: this._startTs ? (Date.now() - this._startTs) / 1000 : 0 });
               }
             } else {
@@ -6911,20 +6946,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         rec.onerror = e => {
           const name = (e && e.error) || '';
           if (name === 'not-allowed' || name === 'service-not-allowed') {
-            this._shouldListen = false;
-            this.listening = false;
-            this.interimText = '';
+            this._shouldListen = false; this.listening = false; this.interimText = '';
             this.setStatus('麦克风权限被拒绝，无法转写。请在地址栏左侧锁图标中允许麦克风后重试。', 'error');
             this.syncBtn();
           } else if (name === 'network') {
-            this._shouldListen = false;
-            this.listening = false;
-            this.interimText = '';
+            this._shouldListen = false; this.listening = false; this.interimText = '';
             this.setStatus('在线识别需要网络连接。如需离线使用，请用 PakePlus 打包桌面版（使用 Windows 本地识别）。', 'error');
             this.syncBtn();
           } else if (name === 'audio-capture') {
-            this._shouldListen = false;
-            this.listening = false;
+            this._shouldListen = false; this.listening = false;
             this.setStatus('未检测到可用的麦克风设备。', 'error');
             this.syncBtn();
           }
@@ -6945,40 +6975,49 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       try {
         this.rec.start();
         this.listening = true;
+        this._engineActive = 'web';
         this.setStatus('正在聆听…（浏览器在线识别，需联网）', 'ok');
       } catch (err) {}
       this.syncBtn();
       this.render();
     },
 
+    /* ---------- 公共入口 ---------- */
     async start() {
       if (this.listening) return;
-      // 先等 Tauri 就绪（含重试），再决定走离线还是在线回退
       const ready = await this.waitReady(1500);
-      if (ready) {
-        u.toast('已启动离线识别（不联网）', 'success', 1500);
-        this._runOffline().catch(() => {}); return;
-      }
+      if (ready) { await this._startOffline(); return; }
       if (SR) {
         u.toast('当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。', 'info', 4500);
-        this._runWeb(); return;
+        this._runWeb();
+        return;
       }
       u.toast('当前环境不支持语音识别。离线识别需使用 PakePlus 桌面版。', 'error', 3800);
     },
 
-    stop() {
-      const wasOffline = this._offlineBusy;
+    async stop() {
+      if (!this.listening && !this._workerPromise && !this.rec) return;
       this._shouldListen = false;
+      const wasWeb = !!this.rec;
       this.listening = false;
-      if (this.rec) { try { this.rec.stop(); } catch (e) {} }
-      this._startTs = 0;
-      this.interimText = '';
-      if (wasOffline) {
-        // 当前这段 PowerShell 识别会自然结束（最多约 CHUNK_SEC 秒），循环随即退出
-        this.setStatus('正在结束最后一段识别，请稍候…', '');
-      } else {
+      this._stopPolling();
+      if (wasWeb) {
+        try { this.rec.stop(); } catch (e) {}
+        this.rec = null;
+        this.interimText = '';
+        this._engineActive = null;
         this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
+        this.syncBtn();
+        this.render();
+        return;
       }
+      this.setStatus('正在结束识别…', '');
+      try { await this.invokePowerShell(this._stopScript()); } catch (e) {}
+      try { await this._flushRead(); } catch (e) {}
+      try { if (this._workerPromise) await this._workerPromise; } catch (e) {}
+      this._workerPromise = null;
+      this._engineActive = null;
+      this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
       this.syncBtn();
       this.render();
     },
@@ -6987,13 +7026,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       if (this.listening) this.stop(); else this.start();
     },
 
+    /* ---------- UI ---------- */
     setStatus(text, type) {
       const el = $('stt-status');
       if (el) {
         el.textContent = text || '';
         el.className = 'stt-status' + (type ? ' ' + type : '');
       }
-      // 错误信息同时写入面板内的错误条，避免 toast 一闪而过、来不及看
       if (type === 'error') this.showErr(text);
     },
 
@@ -7023,7 +7062,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     render() {
       const area = $('stt-text');
       if (area) {
-        // 只在内容真正变化时写 DOM，避免光标跳动
         const shown = this.finalText + (this.interimText ? (this.finalText ? '\n' : '') + this.interimText : '');
         if (area.value !== shown) area.value = shown;
         area.scrollTop = area.scrollHeight;
@@ -7047,13 +7085,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         auto.checked = this.autoWithRec;
         auto.addEventListener('change', () => { this.autoWithRec = !!auto.checked; });
       }
-      // 不基于单次同步检测永久禁用按钮；等 Tauri 就绪（含重试）后再定最终状态。
-      // 这样即使 core 异步挂载稍晚，按钮也不会被误锁，点击时 start() 还会再 waitReady 一次。
       this.syncBtn();
       this.render();
       this.waitReady().then(ready => {
         if (ready) {
-          this.setStatus('已就绪：使用 Windows 离线语音识别（不联网）。', '');
+          this.setStatus('已就绪：使用 Windows 离线语音识别（不联网）。点击「开始转写」后实时显示。', '');
         } else if (SR) {
           this.setStatus('当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。', '');
         } else {
