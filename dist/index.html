@@ -6452,11 +6452,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r4'",
+        "$ver = 'r5'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
         'try {',
         '  Add-Type -AssemblyName System.Runtime.WindowsRuntime',
-        '  [Windows.Foundation.Collections.IVector`1, Windows.Foundation.FoundationContract, ContentType = WindowsRuntime] | Out-Null',
         '  [Windows.Media.SpeechRecognition.SpeechRecognizer, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
         '  [Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
         '  [Windows.Media.SpeechRecognition.SpeechRecognitionResult, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
