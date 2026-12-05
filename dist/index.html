@@ -1504,7 +1504,14 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       await new Promise((resolve, reject) => {
         const to = setTimeout(() => reject(new Error('视频加载超时，可能是浏览器不支持的编码格式')), 20000);
         el.onloadedmetadata = () => { clearTimeout(to); resolve(); };
-        el.onerror = () => { clearTimeout(to); reject(new Error('当前环境无法解码该视频格式（多为 H.264/HEVC 解码器缺失）。请重新录像（已自动改用可解码的格式），或为系统安装对应解码器')); };
+        el.onerror = () => {
+          clearTimeout(to);
+          const me = el.error;
+          const code = me ? me.code : 0;
+          const map = { 1: '加载被中止', 2: '读取/网络错误', 3: '解码失败（文件可能损坏或不完整）', 4: '不支持的格式或解码器缺失' };
+          const detail = (map[code] || '未知错误') + (me && me.message ? '：' + me.message : '');
+          reject(new Error('视频加载失败[' + code + '] ' + detail + '。格式：' + (file.type || '未知') + '，大小 ' + ((file.size || 0) / 1048576).toFixed(2) + 'MB'));
+        };
       });
       const hint = opts && opts.durationHint > 0 ? opts.durationHint : 0;
       let duration = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
@@ -4716,7 +4723,17 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
         if (FC.app && FC.app.addAssetToTimeline) FC.app.addAssetToTimeline(asset.id, true);
         u.toast('录像已导入视频轨', 'success', 2400);
       } catch (err) {
-        u.toast('录像导入失败：' + ((err && err.message) || err) + '（本次格式 ' + type + '，' + (blob.size / 1048576).toFixed(1) + 'MB）', 'error', 5200);
+        u.toast('录像导入失败：' + ((err && err.message) || err), 'error', 6000);
+        // 自动导出原始录像，便于用系统播放器区分“文件损坏”还是“解码器缺失”
+        try {
+          console.log('[rec] 导入失败，chunks=' + chunks.length + '，首片大小=' + (chunks[0] ? chunks[0].size : 0) + '，总大小=' + blob.size);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = file.name;
+          document.body.appendChild(a); a.click();
+          setTimeout(() => { try { a.remove(); URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+          u.toast('已导出原始录像文件「' + file.name + '」。请用系统播放器（如 PotPlayer）打开：能播放=解码器问题，不能播放=录像文件不完整。', 'info', 8000);
+        } catch (e) {}
       }
     }
   };
@@ -6354,9 +6371,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   function isTauriReady() {
     return u.tauriReady();
   }
-  // 每段识别时长上限（秒）：现代引擎会在句间静音处自然断句，通常远小于该值就返回；
-  // 设长一些可减少冷启动丢字、让句子更完整，停止时最多等当前段结束。
-  const CHUNK_SEC = 12;
+  // 每段识别时长上限（秒）：同时作为单次 Recognize 的超时。
+  // 必须足够长（≥8s），让引擎能在句间静音处自然断句、返回完整句子；
+  // 过短会把长句打断丢弃（此前 1s 超时就导致准确率只有 5%）。
+  const CHUNK_SEC = 8;
 
   function fmtClock(sec) {
     sec = Math.max(0, Math.floor(sec));
@@ -6395,7 +6413,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     listening: false,
     _shouldListen: false,   // 期望状态：用于 Web Speech onend 自动重启
     _offlineBusy: false,    // 离线识别循环是否在运行（防重入）
-    _engine: 'modern',      // 离线识别引擎：'modern'(WinRT 现代，推荐) | 'legacy'(SAPI5 旧，兜底)
+    _engine: 'legacy',      // 离线识别引擎：默认 'legacy'(SAPI5，纯离线、稳定)；'modern'(WinRT) 需系统具备编译环境，作可选
     finalText: '',          // 已确认的最终文本（含换行）
     interimText: '',        // 浏览器在线识别的临时文本
     segments: [],           // { text, t } 用于带时间戳导出
@@ -6513,7 +6531,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '$out = New-Object System.Collections.ArrayList',
         '$deadline = [DateTime]::UtcNow.AddSeconds(' + CHUNK_SEC + ')',
         'while ([DateTime]::UtcNow -lt $deadline) {',
-        '  try { $r = $eng.Recognize([TimeSpan]::FromSeconds(1)) } catch { $r = $null }',
+        // 关键：Recognize(timeout) 是“最多等 timeout、识别出一句就立即返回，超时则丢弃本次结果”。
+        // 之前写死 1 秒，导致超过 1 秒的句子全部被超时打断丢弃 → 准确率只有 5%。
+        // 这里把超时设为整段时长，让引擎在句间静音处自然断句、返回完整句子。
+        '  try { $r = $eng.Recognize([TimeSpan]::FromSeconds(' + CHUNK_SEC + ')) } catch { $r = $null }',
         '  if ($r -ne $null -and $r.Text) { [void]$out.Add($r.Text) }',
         '}',
         'try { $eng.Dispose() } catch {}',
@@ -6630,7 +6651,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
           u.toast('为保证离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 6000);
         }
       }
-      this.setStatus('正在使用 Windows 现代语音识别…请开始讲话（句间停顿会自动断句）', 'ok');
+      this.setStatus(this._engine === 'modern'
+        ? '正在使用 Windows 现代语音识别…请开始讲话（句间停顿会自动断句）'
+        : '正在使用 Windows 本地语音识别（离线）…请开始讲话，句间停顿会自动断句', 'ok');
       this.syncBtn();
       let errCount = 0;
       let downgraded = false;
@@ -6659,18 +6682,18 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         if (!payload) continue;
         if (payload.indexOf('E:') === 0) {
           const emsg = base64ToText(payload.slice(2));
-          // 现代引擎失败：自动降级到旧引擎一次（兼容环境），不直接退出
+          // 现代引擎失败：自动降级到本地 SAPI 识别（句间自然断句，准确率正常）
           if (this._engine === 'modern' && !downgraded) {
             downgraded = true;
             this._engine = 'legacy';
-            u.toast('现代识别引擎不可用，已临时切换到兼容引擎（准确率很低）。原因见面板提示。', 'error', 9000);
-            this.setStatus('现代识别引擎不可用：' + emsg + '\n（已临时切换为兼容引擎，准确率很低；修复上面原因后重新开始转写即可恢复）', 'error');
+            u.toast('现代识别引擎不可用，已切换到本地 SAPI 识别（离线）。', 'info', 5000);
+            this.setStatus('已改用本地 SAPI 识别。现代引擎不可用原因：' + emsg, 'error');
             continue;
           }
-          // 旧引擎也失败，或现代引擎连续失败：退出
+          // 本地 SAPI 识别失败：多为未安装中文语音识别器
           this.listening = false;
           u.toast('语音识别不可用，原因见面板提示。', 'error', 6000);
-          this.setStatus('离线识别不可用：' + emsg, 'error');
+          this.setStatus('离线识别不可用：' + emsg + '\n（若提示找不到 zh-CN 识别器，请在「设置 → 时间和语言 → 语言 → 中文(简体) → 语言选项」中下载「语音识别」）', 'error');
           break;
         }
         const txt = base64ToText(payload.slice(2)).trim();
