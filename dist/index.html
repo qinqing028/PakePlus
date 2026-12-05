@@ -4183,8 +4183,9 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
   // 三同步（扩展屏播放+主屏编辑+录像）时 CPU 繁忙，VP8/VP9 的 libvpx 软编码
   // 一旦欠载会产生损坏的 P 帧，错误沿参考链传播 → 画面出现小黑块/小黑点，
   // 1~2 秒后随下一个关键帧恢复。硬编不受 CPU 负载影响，可根除该问题。
-  // MP4/AAC 尾部爆音已由软停止（80ms 淡出 + 500ms 静音尾巴）解决，故 MP4 可安全优先。
-  // 不支持 MP4 封装的老内核会自动 fallback 到 WebM/VP8。
+  // MP4/AAC 尾部爆音已由软停止（80ms 淡出 + 500ms 静音尾巴）解决。
+  // 但“能录 MP4”≠“能解码 MP4”（H.264 依赖系统解码器，canPlayType 会误报），
+  // 故 MP4 候选须经 probeDecode 实测，实测不过自动降级到 WebM，避免“录像导入失败：无法解码”。
   const MIMES = [
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
     'video/webm;codecs=vp8,opus',
@@ -4200,27 +4201,75 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       return !!(this.rec && !this.rec.done);
     },
 
-    pickMime(silent) {
+    /* 实测某格式“录出来后本机 <video> 能否解码”：
+     * 用 canvas.captureStream 造一段约 0.4s 的视频（无需屏幕/麦克风授权），
+     * MediaRecorder 编码成该格式，再交给 <video> 试解码。结果按 mime 缓存。
+     * canPlayType 只声明 MIME 支持、不探测真实解码器，会误报，故必须实测。 */
+    async probeDecode(mime) {
+      if (!this._decodeCache) this._decodeCache = {};
+      if (this._decodeCache[mime] !== undefined) return this._decodeCache[mime];
+      let ok = false;
+      try {
+        const c = document.createElement('canvas');
+        c.width = 64; c.height = 64;
+        const cx = c.getContext('2d');
+        cx.fillStyle = '#123456'; cx.fillRect(0, 0, 64, 64);
+        const stream = c.captureStream(10);
+        const mr = new MediaRecorder(stream, { mimeType: mime });
+        const chunks = [];
+        mr.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+        const stopped = new Promise(res => { mr.onstop = res; });
+        mr.start();
+        const t0 = Date.now();
+        await new Promise(res => {
+          const tick = () => {
+            cx.fillStyle = '#654321'; cx.fillRect(0, 0, 64, 64);
+            if (Date.now() - t0 > 400) return res();
+            requestAnimationFrame(tick);
+          };
+          tick();
+        });
+        try { mr.stop(); } catch (e) {}
+        await stopped;
+        stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+        const blob = new Blob(chunks, { type: mime });
+        if (blob.size > 0) {
+          ok = await new Promise(res => {
+            const v = document.createElement('video');
+            const url = URL.createObjectURL(blob);
+            const to = setTimeout(() => { URL.revokeObjectURL(url); res(false); }, 3000);
+            v.onloadedmetadata = () => { clearTimeout(to); URL.revokeObjectURL(url); res(true); };
+            v.onerror = () => { clearTimeout(to); URL.revokeObjectURL(url); res(false); };
+            v.src = url;
+          });
+        }
+      } catch (e) { ok = false; }
+      this._decodeCache[mime] = ok;
+      return ok;
+    },
+
+    /* 选格式：MP4/H.264 优先（GPU 硬编，防小黑块），但必须通过 probeDecode 实测能解码；
+     * 实测不过则自动降级到 WebM（VP9/VP8，Chromium 内置软解，能录就能播）。 */
+    async pickMimeAsync(silent) {
       if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
-      // 关键：能“录制”不等于能“解码播放”。MediaRecorder.isTypeSupported 只保证编码，
-      // 而导入时间轴 / 扩展屏 / 导出都靠 <video> 解码。某些环境（如 WebView2 更新后）
-      // 能录 MP4/H.264 却解不了 H.264，导致“录像导入失败：无法解码该视频格式”。
-      // 因此候选必须同时满足：isTypeSupported（能录）且 video.canPlayType 非空（能播）。
-      const v = this._probeVideo || (this._probeVideo = document.createElement('video'));
-      const usable = m => {
-        try { return MediaRecorder.isTypeSupported(m) && !!v.canPlayType(m); } catch (e) { return false; }
-      };
-      if (silent) {
+      const list = silent ? [
         // 纯视频容器（不带音频编解码器），避免播放器解析空音轨容器时插噪点
-        const videoOnly = [
-          'video/mp4;codecs=avc1.42E01E',
-          'video/webm;codecs=vp9',
-          'video/webm;codecs=vp8',
-          'video/webm'
-        ];
-        return videoOnly.find(usable) || '';
+        'video/mp4;codecs=avc1.42E01E',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm'
+      ] : MIMES;
+      for (const m of list) {
+        let supported = false;
+        try { supported = MediaRecorder.isTypeSupported(m); } catch (e) {}
+        if (!supported) continue;
+        if (/mp4/i.test(m)) {
+          const ok = await this.probeDecode(m);
+          if (!ok) continue;
+        }
+        return m;
       }
-      return MIMES.find(usable) || '';
+      return '';
     },
 
     async listAudioInputs() {
@@ -4467,7 +4516,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       }
 
       // ===== 选 MIME =====
-      const mime = this.pickMime(silent);
+      const mime = await this.pickMimeAsync(silent);
       let mr;
       try {
         // 码率 8 Mbps：5 Mbps 对 1080p30 偏紧，画面复杂时压缩伪影会加重黑块感；
@@ -6460,16 +6509,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r6'",
+        "$ver = 'r7'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r6.dll'",
+        "$dll = Join-Path $env:TEMP 'fc-stt-r7.dll'",
         'try {',
-        '  if (Test-Path $dll) {',
-        '    Add-Type -Path $dll',
-        '  } else {',
+        '  if (-not (Test-Path $dll)) {',
         '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
         '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
         "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
+        "    $cs = Join-Path $env:TEMP 'fc-stt-r7.cs'",
         "    $src = @'",
         'using System;',
         'using System.Text;',
@@ -6516,10 +6564,20 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '  }',
         '}',
         "'@",
-        "    Add-Type -TypeDefinition $src -Language CSharp -OutputType Library -OutputAssembly $dll -ReferencedAssemblies @('System','System.Core',$rtRef,(Join-Path $wm 'Windows.Foundation.winmd'),(Join-Path $wm 'Windows.Media.winmd'),(Join-Path $wm 'Windows.Globalization.winmd'))",
+        '    Set-Content -Path $cs -Value $src -Encoding UTF8',
+        "    $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'",
+        "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
+        "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
+        "    $refs = @($rtRef, (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Globalization.winmd'))",
+        "    $cscArgs = @('/nologo','/target:library','/platform:anycpu',('/out:\"' + $dll + '\"'))",
+        "    foreach ($r in $refs) { $cscArgs += ('/reference:\"' + $r + '\"') }",
+        "    $cscArgs += ('\"' + $cs + '\"')",
+        '    $out = & $csc $cscArgs 2>&1',
+        "    if ($LASTEXITCODE -ne 0) { throw ('csc 编译失败：' + ($out -join ' ')) }",
         '  }',
+        '  Add-Type -Path $dll',
         '} catch {',
-        "  EmitErr('C# 识别引擎编译失败：' + $_.Exception.Message);",
+        "  EmitErr('C# 引擎准备失败：' + $_.Exception.Message);",
         '  exit',
         '}',
         'try { $res = [FcStt]::Run(' + CHUNK_SEC + ') } catch { EmitErr("调用失败：" + $_.Exception.Message); exit }',
