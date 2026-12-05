@@ -1038,6 +1038,30 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
     utf8ToBase64(str) {
       return this.bytesToBase64(new TextEncoder().encode(String(str == null ? '' : str)));
     },
+    /* 用浏览器原生 CompressionStream 做 gzip 压缩 → base64。
+       用于把超长 PowerShell 脚本压短（约 1/5），避开 Windows CreateProcess
+       命令行 32767 字符上限（错误 206 "文件名或扩展名太长"）。
+       解压端用 PowerShell GZipStream，gzip 格式匹配无歧义。 */
+    async gzipBase64(str) {
+      const data = new TextEncoder().encode(String(str == null ? '' : str));
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(data);
+      writer.close();
+      const reader = cs.readable.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.length;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.length; }
+      return this.bytesToBase64(out);
+    },
     base64ToBytes(b64) {
       const bin = atob(String(b64 || '').trim());
       const bytes = new Uint8Array(bin.length);
@@ -6938,6 +6962,62 @@ exit 0
 `;
     },
 
+    /* 构造一个短小的 PowerShell 引导脚本：把 gzip+base64 的脚本解压后 Invoke-Expression 执行。
+       用于把超长 worker 脚本压到 Windows CreateProcess 命令行 32767 字符上限以内（修复错误 206）。
+       全程不使用反引号，避免破坏外层 JS 模板字面量。 */
+    _gzipBootstrap(b64z) {
+      return [
+        "$z='" + b64z + "'",
+        "try { Add-Type -AssemblyName System.IO.Compression } catch {}",
+        "$b=[Convert]::FromBase64String($z)",
+        "$ms=New-Object System.IO.MemoryStream(,$b)",
+        "$ds=New-Object System.IO.Compression.GZipStream($ms,[System.IO.Compression.CompressionMode]::Decompress)",
+        "$sr=New-Object System.IO.StreamReader($ds,[System.Text.Encoding]::UTF8)",
+        "$s=$sr.ReadToEnd()",
+        "try { $sr.Close() } catch {}",
+        "try { $ds.Close() } catch {}",
+        "try { $ms.Close() } catch {}",
+        "Invoke-Expression $s"
+      ].join('; ');
+    },
+
+    /* 执行超长 PowerShell 脚本：优先 gzip 压缩单次传递（快，仅 1 次冷启动）；
+       若浏览器无 CompressionStream（旧 WebView2），退化为分块写临时 .ps1 再 -File 执行。 */
+    async _runBigPowerShell(script) {
+      if (typeof CompressionStream !== 'undefined') {
+        try {
+          const b64z = await u.gzipBase64(script);
+          return this.invokePowerShell(this._gzipBootstrap(b64z));
+        } catch (e) {
+          // 压缩失败则走兜底分块路径
+        }
+      }
+      return this._runViaChunkedFile(script);
+    },
+
+    /* 兜底：把脚本转 base64 后分块追加到临时文件，解码为 .ps1 再 -File 执行。
+       每条命令远短于 32767 上限，不依赖浏览器压缩 API。 */
+    async _runViaChunkedFile(script) {
+      const b64 = u.utf8ToBase64(script);
+      const chunk = 18000;
+      const clear = "if (Test-Path -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt')) { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt') -Force }";
+      await this.invokePowerShell(clear);
+      for (let i = 0; i < b64.length; i += chunk) {
+        const part = b64.slice(i, i + chunk);
+        await this.invokePowerShell("Add-Content -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt') -Value '" + part + "' -Encoding ASCII -NoNewline");
+      }
+      const final = [
+        "$p = Join-Path $env:TEMP 'fc-stt-b64.txt'",
+        "$b = [Convert]::FromBase64String((Get-Content -LiteralPath $p -Raw))",
+        "$ps = Join-Path $env:TEMP 'fc-stt-worker.ps1'",
+        "[IO.File]::WriteAllBytes($ps, $b)",
+        "& powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ps",
+        "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue",
+        "Remove-Item -LiteralPath $ps -Force -ErrorAction SilentlyContinue"
+      ].join('; ');
+      return this.invokePowerShell(final);
+    },
+
     async _startOffline() {
       this.listening = true;
       this._idlePolls = 0;
@@ -6956,7 +7036,8 @@ exit 0
       this.setStatus('正在启动离线识别…', 'ok');
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
-      this._workerPromise = this.invokePowerShell(this._workerScript(u.utf8ToBase64(this.targetDevice || ''))).then(
+      // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
+      this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this.targetDevice || ''))).then(
         () => { if (this.listening) this._handleWorkerExit(); },
         (err) => { if (this.listening) this._handleWorkerExit((err && err.message) || String(err)); }
       );
