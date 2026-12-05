@@ -24,7 +24,7 @@ jobs:
                 include:
                     - platform: 'windows-latest'
                       target: 'x86_64-pc-windows-msvc'
-                      args: ''
+                      args: '--bundles nsis'
 
         runs-on: ${{ matrix.platform }}
         timeout-minutes: 60
