@@ -1498,21 +1498,59 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       return asset;
     },
     async _addVideoAsset(file, opts) {
-      const url = URL.createObjectURL(file);
-      const el = document.createElement('video');
-      el.src = url; el.preload = 'auto'; el.playsInline = true; el.crossOrigin = 'anonymous';
-      await new Promise((resolve, reject) => {
-        const to = setTimeout(() => reject(new Error('视频加载超时，可能是浏览器不支持的编码格式')), 20000);
-        el.onloadedmetadata = () => { clearTimeout(to); resolve(); };
-        el.onerror = () => {
+      // 关键：不要设置 crossOrigin。blob:/data: 都是同源资源，
+      // 设置成 CORS 模式后，部分新版 WebView2/Chromium 会以
+      // “Media load rejected by URL safety check”（MediaError 4）拒绝加载。
+      const mkErr = (code, msg, me) => {
+        const e = new Error('视频加载失败[' + code + '] ' + msg +
+          '。格式：' + (file.type || '未知') + '，大小 ' + ((file.size || 0) / 1048576).toFixed(2) + 'MB');
+        e.mediaCode = code;
+        e.mediaMessage = me && me.message;
+        return e;
+      };
+      const trySrc = src => new Promise((resolve, reject) => {
+        const v = document.createElement('video');
+        v.preload = 'auto'; v.playsInline = true;
+        let settled = false;
+        const done = (ok, val) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(to);
-          const me = el.error;
-          const code = me ? me.code : 0;
-          const map = { 1: '加载被中止', 2: '读取/网络错误', 3: '解码失败（文件可能损坏或不完整）', 4: '不支持的格式或解码器缺失' };
-          const detail = (map[code] || '未知错误') + (me && me.message ? '：' + me.message : '');
-          reject(new Error('视频加载失败[' + code + '] ' + detail + '。格式：' + (file.type || '未知') + '，大小 ' + ((file.size || 0) / 1048576).toFixed(2) + 'MB'));
+          v.onloadedmetadata = null; v.onerror = null;
+          if (ok) resolve(v); else reject(val);
         };
+        const to = setTimeout(() => done(false, mkErr(-1, '视频加载超时（20 秒）')), 20000);
+        v.onloadedmetadata = () => done(true, v);
+        v.onerror = () => {
+          const me = v.error;
+          const code = me ? me.code : 0;
+          const map = { 1: '加载被中止', 2: '读取错误', 3: '解码失败（文件可能不完整）', 4: '格式不支持或被 URL 安全检查拦截' };
+          done(false, mkErr(code, (map[code] || '未知错误') + (me && me.message ? '（' + me.message + '）' : ''), me));
+        };
+        v.src = src;
       });
+      let url = URL.createObjectURL(file);
+      let el;
+      try {
+        el = await trySrc(url);
+      } catch (e1) {
+        // 若 blob: 被 Chromium 的 URL 安全检查拦截，退化为 data: URL 再试一次
+        const blocked = e1.mediaCode === 4 && /safety check|rejected/i.test(String(e1.mediaMessage || e1.message));
+        if (blocked && file.size <= 300 * 1048576) {
+          const dataUrl = await new Promise((res, rej) => {
+            const fr = new FileReader();
+            fr.onload = () => res(String(fr.result || ''));
+            fr.onerror = () => rej(new Error('读取录像文件失败'));
+            fr.readAsDataURL(file);
+          });
+          try { URL.revokeObjectURL(url); } catch (e) {}
+          url = dataUrl;
+          el = await trySrc(url);
+          u.toast('本地 blob 链接受限，已改用兼容方式加载录像（文件较大时可能稍慢）', 'info', 3200);
+        } else {
+          throw e1;
+        }
+      }
       const hint = opts && opts.durationHint > 0 ? opts.durationHint : 0;
       let duration = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       if (!duration) {
@@ -1547,7 +1585,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
     async _addAudioAsset(file) {
       const url = URL.createObjectURL(file);
       const el = document.createElement('audio');
-      el.src = url; el.preload = 'auto'; el.crossOrigin = 'anonymous';
+      el.src = url; el.preload = 'auto'; // 不要设 crossOrigin：本地 blob 同源，CORS 模式会被 URL 安全检查拦截
       let buffer = null, duration = 0, peaks = [];
       try {
         const ab = await file.arrayBuffer();
@@ -5260,7 +5298,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
           v.muted = false;
           v.playsInline = true;
           v.preload = 'auto';
-          v.crossOrigin = 'anonymous';
+          // 不设 crossOrigin：blob 同源资源在部分 WebView2 上会被 URL 安全检查拦截
           this.videoClones[a.id] = v;
         }
         if (a.type === 'audio' && a.url && !this.mediaClones[a.id]) {
@@ -6375,6 +6413,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   // 必须足够长（≥8s），让引擎能在句间静音处自然断句、返回完整句子；
   // 过短会把长句打断丢弃（此前 1s 超时就导致准确率只有 5%）。
   const CHUNK_SEC = 8;
+  // SAPI 旧引擎在句间停顿才断句；超时过短会丢弃长句，因此给更长的窗口
+  const LEGACY_SEC = 15;
 
   function fmtClock(sec) {
     sec = Math.max(0, Math.floor(sec));
@@ -6413,7 +6453,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     listening: false,
     _shouldListen: false,   // 期望状态：用于 Web Speech onend 自动重启
     _offlineBusy: false,    // 离线识别循环是否在运行（防重入）
-    _engine: 'legacy',      // 离线识别引擎：默认 'legacy'(SAPI5，纯离线、稳定)；'modern'(WinRT) 需系统具备编译环境，作可选
+    _engine: 'modern',      // 离线识别引擎：优先 'modern'(WinRT 现代，准确率高)；失败自动降级 'legacy'(SAPI5)
     finalText: '',          // 已确认的最终文本（含换行）
     interimText: '',        // 浏览器在线识别的临时文本
     segments: [],           // { text, t } 用于带时间戳导出
@@ -6529,12 +6569,12 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '  exit',
         '}',
         '$out = New-Object System.Collections.ArrayList',
-        '$deadline = [DateTime]::UtcNow.AddSeconds(' + CHUNK_SEC + ')',
+        '$deadline = [DateTime]::UtcNow.AddSeconds(' + LEGACY_SEC + ')',
         'while ([DateTime]::UtcNow -lt $deadline) {',
         // 关键：Recognize(timeout) 是“最多等 timeout、识别出一句就立即返回，超时则丢弃本次结果”。
-        // 之前写死 1 秒，导致超过 1 秒的句子全部被超时打断丢弃 → 准确率只有 5%。
-        // 这里把超时设为整段时长，让引擎在句间静音处自然断句、返回完整句子。
-        '  try { $r = $eng.Recognize([TimeSpan]::FromSeconds(' + CHUNK_SEC + ')) } catch { $r = $null }',
+        // 之前写死 1 秒，导致超过 1 秒的句子全部被超时打断丢弃 → 准确率极低。
+        // 这里把超时设长，让引擎在句间静音处自然断句、返回完整句子。
+        '  try { $r = $eng.Recognize([TimeSpan]::FromSeconds(' + LEGACY_SEC + ')) } catch { $r = $null }',
         '  if ($r -ne $null -and $r.Text) { [void]$out.Add($r.Text) }',
         '}',
         'try { $eng.Dispose() } catch {}',
@@ -6552,15 +6592,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r8'",
+        "$ver = 'r9'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r8.dll'",
+        "$dll = Join-Path $env:TEMP 'fc-stt-r9.dll'",
         'try {',
         '  if (-not (Test-Path $dll)) {',
         '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
         '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
         "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
-        "    $cs = Join-Path $env:TEMP 'fc-stt-r8.cs'",
+        "    $cs = Join-Path $env:TEMP 'fc-stt-r9.cs'",
         "    $src = @'",
         'using System;',
         'using System.Text;',
@@ -6611,19 +6651,40 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         "    $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'",
         "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
         "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
-        "    $refs = @($rtRef, (Join-Path $wm 'Windows.Foundation.winmd'), (Join-Path $wm 'Windows.Media.winmd'), (Join-Path $wm 'Windows.Globalization.winmd'))",
-        // winmd 内的类型引用了 System.Runtime 等“外观程序集”，csc 不会自动带上（否则 CS0012），
-        // 这里把 .NET Framework 的 Facades 目录整体加入引用
-        "    $fx = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\Facades'",
-        "    if (-not (Test-Path $fx)) { $fx = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\Facades' }",
-        '    if (Test-Path $fx) {',
-        '      Get-ChildItem -Path $fx -Filter *.dll | ForEach-Object { $refs += $_.FullName }',
+        '    $refs = @($rtRef, (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd"))',
+        // winmd 内的类型依赖 System.Runtime 等“外观程序集”（Facades），csc 不会自动引用，
+        // 否则报 CS0012。这里按程序集名自动到 GAC / Facades / 运行时目录查找。
+        '    function Resolve-Ref([string]$name) {',
+        '      $cands = @()',
+        '      $gac = Join-Path $env:WINDIR ("Microsoft.NET/assembly/GAC_MSIL/" + $name)',
+        '      if (Test-Path $gac) { $cands += @(Get-ChildItem -Path $gac -Recurse -Filter ($name + ".dll") -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }',
+        '      foreach ($d in @("Microsoft.NET/Framework64/v4.0.30319/Facades", "Microsoft.NET/Framework/v4.0.30319/Facades", "Microsoft.NET/Framework64/v4.0.30319", "Microsoft.NET/Framework/v4.0.30319")) {',
+        '        $p = Join-Path $env:WINDIR ($d + "/" + $name + ".dll")',
+        '        if (Test-Path $p) { $cands += $p }',
+        '      }',
+        '      return ($cands | Select-Object -First 1)',
         '    }',
-        "    $cscArgs = @('/nologo','/target:library','/platform:anycpu',('/out:\"' + $dll + '\"'))",
-        "    foreach ($r in $refs) { $cscArgs += ('/reference:\"' + $r + '\"') }",
-        "    $cscArgs += ('\"' + $cs + '\"')",
-        '    $out = & $csc $cscArgs 2>&1',
-        "    if ($LASTEXITCODE -ne 0) { throw ('csc 编译失败：' + ($out -join ' ')) }",
+        "    $cscBase = @('/nologo','/target:library','/platform:anycpu',('/out:\"' + $dll + '\"'),('\"' + $cs + '\"'))",
+        "    $refArgs = @()",
+        "    foreach ($r in $refs) { $refArgs += ('/reference:\"' + $r + '\"') }",
+        '    $out = $null',
+        '    for ($attempt = 0; $attempt -lt 6; $attempt++) {',
+        '      $out = & $csc ($cscBase + $refArgs) 2>&1',
+        '      if ($LASTEXITCODE -eq 0) { break }',
+        '      $missing = @()',
+        '      foreach ($line in $out) {',
+        '        $s = [string]$line',
+        "        if ($s -match 'CS0012' -and $s -match '[\\u201c\"]([A-Za-z0-9_.]+),') { $missing += $Matches[1] }",
+        '      }',
+        '      if ($missing.Count -eq 0) { break }',
+        '      $added = $false',
+        '      foreach ($m in ($missing | Select-Object -Unique)) {',
+        '        $p = Resolve-Ref $m',
+        '        if ($p) { $refArgs += ("/reference:\"" + $p + "\""); $added = $true }',
+        '      }',
+        '      if (-not $added) { break }',
+        '    }',
+        "    if ($LASTEXITCODE -ne 0) { throw ('csc 编译失败：' + ((@($out) | ForEach-Object { [string]$_ }) -join ' ')) }",
         '  }',
         '  Add-Type -Path $dll',
         '} catch {',
