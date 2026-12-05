@@ -1531,22 +1531,37 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       });
       let url = URL.createObjectURL(file);
       let el;
+      let usedMse = false;
       try {
         el = await trySrc(url);
       } catch (e1) {
-        // 若 blob: 被 Chromium 的 URL 安全检查拦截，退化为 data: URL 再试一次
+        // 打包版页面运行在自定义协议下时，其来源被视为不透明，
+        // Chromium 会以 “Media load rejected by URL safety check” 拒绝 blob:/data: 媒体。
+        // 这时改用 MediaSource 直接把数据喂给 <video>（不经过 URL，不受该检查与 CSP 限制）。
         const blocked = e1.mediaCode === 4 && /safety check|rejected/i.test(String(e1.mediaMessage || e1.message));
-        if (blocked && file.size <= 300 * 1048576) {
-          const dataUrl = await new Promise((res, rej) => {
-            const fr = new FileReader();
-            fr.onload = () => res(String(fr.result || ''));
-            fr.onerror = () => rej(new Error('读取录像文件失败'));
-            fr.readAsDataURL(file);
-          });
-          try { URL.revokeObjectURL(url); } catch (e) {}
-          url = dataUrl;
-          el = await trySrc(url);
-          u.toast('本地 blob 链接受限，已改用兼容方式加载录像（文件较大时可能稍慢）', 'info', 3200);
+        if (blocked && file.size <= 400 * 1048576 && !this._mediaLoadBlocked) {
+          try {
+            // 先试 data:（普通浏览器环境常用）；失败再退到 MediaSource
+            const dataUrl = await new Promise((res, rej) => {
+              const fr = new FileReader();
+              fr.onload = () => res(String(fr.result || ''));
+              fr.onerror = () => rej(new Error('读取录像文件失败'));
+              fr.readAsDataURL(file);
+            });
+            try { URL.revokeObjectURL(url); } catch (e) {}
+            url = dataUrl;
+            el = await trySrc(url);
+            u.toast('本地 blob 链接受限，已改用兼容方式加载录像', 'info', 2800);
+          } catch (e2) {
+            try { URL.revokeObjectURL(url); } catch (e) {}
+            url = '';
+            el = document.createElement('video');
+            el.playsInline = true; el.preload = 'auto';
+            await this.mseAttach(el, file);
+            usedMse = true;
+            this._mediaLoadBlocked = true;   // 后续录像不再做无意义的解码探测
+            u.toast('已用 MediaSource 方式加载录像（打包版安全策略限制，不影响使用）', 'info', 3200);
+          }
         } else {
           throw e1;
         }
@@ -1562,10 +1577,49 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       const asset = {
         id: u.uid('as'), type: 'video', name: file.name, baseName: u.baseName(file.name),
         url, el, duration, width: el.videoWidth || 16, height: el.videoHeight || 9,
-        size: file.size, thumb, file
+        size: file.size, thumb, file, mse: usedMse
       };
       try { el.currentTime = 0; } catch (e) {}
       return this._pushAsset(asset);
+    },
+    /* 用 MediaSource 给 <video> 喂数据：不经过 URL，绕开打包版自定义协议下
+     * “Media load rejected by URL safety check” 与 CSP media-src 的限制。 */
+    mseAttach(el, blob) {
+      return new Promise((resolve, reject) => {
+        const MS = window.MediaSource || window.ManagedMediaSource;
+        if (!MS) return reject(new Error('当前环境不支持 MediaSource'));
+        const type = blob.type || 'video/webm';
+        if (!MS.isTypeSupported(type)) return reject(new Error('MediaSource 不支持该格式：' + type));
+        let ms;
+        try { ms = new MS(); } catch (e) { return reject(e); }
+        let settled = false;
+        const fail = err => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(to);
+          try { if (ms && ms.readyState === 'open') ms.endOfStream(); } catch (e) {}
+          reject(err);
+        };
+        const ok = () => { if (settled) return; settled = true; clearTimeout(to); resolve(); };
+        const to = setTimeout(() => fail(new Error('MediaSource 加载超时（60 秒）')), 60000);
+        el.playsInline = true; el.preload = 'auto';
+        el.onerror = () => fail(new Error('MediaSource 播放错误'));
+        try { el.srcObject = ms; } catch (e) { return fail(e); }
+        ms.addEventListener('sourceopen', () => {
+          let sb;
+          try { sb = ms.addSourceBuffer(type); } catch (e) { return fail(e); }
+          blob.arrayBuffer().then(buf => {
+            const onEnd = () => {
+              sb.removeEventListener('updateend', onEnd);
+              try { if (ms.readyState === 'open') ms.endOfStream(); } catch (e) {}
+              if (el.readyState >= 2) ok();
+              else el.addEventListener('loadeddata', ok, { once: true });
+            };
+            sb.addEventListener('updateend', onEnd);
+            try { sb.appendBuffer(new Uint8Array(buf)); } catch (e) { fail(e); }
+          }, fail);
+        }, { once: true });
+      });
     },
     async _addImageAsset(file) {
       const url = URL.createObjectURL(file);
@@ -4251,6 +4305,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
      * MediaRecorder 编码成该格式，再交给 <video> 试解码。结果按 mime 缓存。
      * canPlayType 只声明 MIME 支持、不探测真实解码器，会误报，故必须实测。 */
     async probeDecode(mime) {
+      if (FC.store && FC.store._mediaLoadBlocked) return false; // 已知媒体加载受限，跳过探测
       if (!this._decodeCache) this._decodeCache = {};
       if (this._decodeCache[mime] !== undefined) return this._decodeCache[mime];
       let ok = false;
@@ -5292,9 +5347,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         this.offscreen.height = H;
       }
       store.assets.forEach(a => {
-        if (a.type === 'video' && a.url && !this.videoClones[a.id]) {
+        if (a.type === 'video' && !this.videoClones[a.id] && (a.url || a.file)) {
           const v = document.createElement('video');
-          v.src = a.url;
+          if (a.url) v.src = a.url;
+          else if (a.file && store.mseAttach) {
+            // 打包版自定义协议下 blob/data 会被安全策略拦截，改走 MediaSource
+            store.mseAttach(v, a.file).catch(() => {});
+          }
           v.muted = false;
           v.playsInline = true;
           v.preload = 'auto';
@@ -6413,8 +6472,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   // 必须足够长（≥8s），让引擎能在句间静音处自然断句、返回完整句子；
   // 过短会把长句打断丢弃（此前 1s 超时就导致准确率只有 5%）。
   const CHUNK_SEC = 8;
-  // SAPI 旧引擎在句间停顿才断句；超时过短会丢弃长句，因此给更长的窗口
-  const LEGACY_SEC = 15;
+  // SAPI 旧引擎：连续异步识别窗口（秒），窗口内实时收集结果，窗口结束一次性返回
+  const LEGACY_SEC = 10;
 
   function fmtClock(sec) {
     sec = Math.max(0, Math.floor(sec));
@@ -6569,14 +6628,19 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '  exit',
         '}',
         '$out = New-Object System.Collections.ArrayList',
-        '$deadline = [DateTime]::UtcNow.AddSeconds(' + LEGACY_SEC + ')',
-        'while ([DateTime]::UtcNow -lt $deadline) {',
-        // 关键：Recognize(timeout) 是“最多等 timeout、识别出一句就立即返回，超时则丢弃本次结果”。
-        // 之前写死 1 秒，导致超过 1 秒的句子全部被超时打断丢弃 → 准确率极低。
-        // 这里把超时设长，让引擎在句间静音处自然断句、返回完整句子。
-        '  try { $r = $eng.Recognize([TimeSpan]::FromSeconds(' + LEGACY_SEC + ')) } catch { $r = $null }',
-        '  if ($r -ne $null -and $r.Text) { [void]$out.Add($r.Text) }',
-        '}',
+        // 改用 SAPI 连续异步识别：引擎在句间静音处自然断句，不会因单次 Recognize 超时
+        // 丢弃正在说的长句（这是之前“说 100 字只出 10 个字”的主要原因）。
+        '$bag = New-Object System.Collections.ArrayList',
+        '$evt = Register-ObjectEvent -InputObject $eng -EventName SpeechRecognized -Action {',
+        '  $r = $EventArgs.Result',
+        '  if ($r -ne $null -and $r.Text) { [void]$Event.MessageData.Add($r.Text) }',
+        '} -MessageData $bag',
+        'try { $eng.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple) } catch { }',
+        'Start-Sleep -Seconds ' + LEGACY_SEC,
+        'try { $eng.RecognizeAsyncCancel() } catch { }',
+        'Start-Sleep -Milliseconds 200',
+        'try { Unregister-Event -SourceIdentifier $evt.Name -ErrorAction SilentlyContinue } catch { }',
+        'foreach ($line in $bag) { [void]$out.Add([string]$line) }',
         'try { $eng.Dispose() } catch {}',
         "  'R:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($out -join [char]10)))"
       ].join('\n');
