@@ -6744,7 +6744,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         "    $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'",
         "    if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }",
         "    if (-not (Test-Path $csc)) { throw '未找到 C# 编译器 csc.exe' }",
-        '    $refs = @($rtRef, (Join-Path $wm "Windows.winmd"), (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd"))',
+        '    $refs = @($rtRef, (Join-Path $wm "Windows.winmd"), (Join-Path $wm "Windows.Foundation.winmd"), (Join-Path $wm "Windows.Media.winmd"), (Join-Path $wm "Windows.Globalization.winmd")) | Where-Object { Test-Path $_ }',
         // winmd 内的类型依赖 System.Runtime 等“外观程序集”（Facades），csc 不会自动引用，
         // 否则报 CS0012。这里按程序集名自动到 GAC / Facades / 运行时目录查找。
         '    function Resolve-Ref([string]$name) {',
@@ -6809,6 +6809,19 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         ? '正在使用 Windows 现代语音识别…请开始讲话（句间停顿会自动断句）'
         : '正在使用 Windows 本地语音识别（离线）…请开始讲话，句间停顿会自动断句', 'ok');
       this.syncBtn();
+      // 现代引擎依赖系统 WinMetadata（尤其 Windows.winmd）。若本机缺失，
+      // 直接使用连续识别的本地引擎并说明原因，避免每次启动都刷编译错误。
+      if (this._engine === 'modern' && !this._metaChecked) {
+        this._metaChecked = true;
+        try {
+          const chk = await this.invokePowerShell("$w = Join-Path $env:WINDIR 'System32/WinMetadata'; 'W=' + (Test-Path (Join-Path $w 'Windows.winmd')) + ';M=' + (Test-Path (Join-Path $w 'Windows.Media.winmd'))");
+          if (/W=False/i.test(chk) || /M=False/i.test(chk)) {
+            this._engine = 'legacy';
+            this.setStatus('系统缺少 Windows.winmd（WinMetadata 不完整），已使用本地连续识别引擎（离线）。', 'ok');
+            u.toast('本机缺少 Windows.winmd，已使用本地连续识别（离线，准确率略低于现代引擎）。', 'info', 6000);
+          }
+        } catch (e) {}
+      }
       let errCount = 0;
       let downgraded = false;
       while (this.listening) {
@@ -6847,7 +6860,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
           // 本地 SAPI 识别失败：多为未安装中文语音识别器
           this.listening = false;
           u.toast('语音识别不可用，原因见面板提示。', 'error', 6000);
-          this.setStatus('离线识别不可用：' + emsg + '\n（若提示找不到 zh-CN 识别器，请在「设置 → 时间和语言 → 语言 → 中文(简体) → 语言选项」中下载「语音识别」）', 'error');
+          this.setStatus('离线识别不可用：' + emsg + '\n（若提示缺少 Windows.winmd 或 zh-CN 识别器，请安装系统中文语音识别组件；不影响本地连续识别）', 'error');
           break;
         }
         const txt = base64ToText(payload.slice(2)).trim();
