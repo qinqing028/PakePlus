@@ -6476,47 +6476,52 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
  *   2. 浏览器网页版：退回到浏览器内置 Web Speech API（多数 Chromium 构建走云端，需联网）。
  *
  * 【关键架构：长驻进程 + 文件桥实时流式输出】
- *   旧方案每 8~10 秒才让 PowerShell 一次性返回整段结果，导致：
- *     - 说完好几句才一次性蹦出几个字（体感卡顿）；
- *     - 跨窗口边界的句子被 RecognizeAsyncCancel 截断（错字、漏字）。
- *   新方案启动一个常驻 PowerShell 识别进程，每识别完一句就立刻写入
+ *   启动一个常驻 PowerShell 识别进程，每识别完一句就立刻写入
  *   %TEMP%\fc-stt-out.txt；前端以自适应间隔轮询该文件，把新句子实时追加到文本框。
- *   停止时创建 fc-stt.stop 标志文件并按 PID 结束进程，句子不再被截断。
+ *
+ * 【SAPI 为何用同步 Recognize() 循环，而不用事件 -Action】
+ *   旧实现用 Register-ObjectEvent -Action 订阅 SpeechRecognized 事件。但在被
+ *   run_command 重定向了 stdout/stderr 的非交互 PowerShell 进程里，事件泵可能不工作，
+ *   表现为“显示正在聆听、却一个字都不出”。同步 Recognize() 每句阻塞返回，不依赖事件泵，
+ *   稳定可靠；配合 InitialSilenceTimeout 定期让出以检查停止标志。
+ *
+ * 【设备不匹配诊断】
+ *   录像通过 fc.recAudioDevice 取指定设备；SAPI 取 Windows“默认录音设备”。
+ *   两者若不是同一个（如录像用耳机麦、默认是笔记本麦），就会出现“录像有声音、转写无字”。
+ *   worker 启动时把默认设备名写入 DBG 行；前端若 15 秒仍无字，据此提示用户核对。
  *
  * 与「录像」联动：开始录像时若勾选了「录像时自动转写」，自动启动；结束录像自动停止。
- * 两条链路各自独立获取麦克风，互不干扰。
  */
 (function () {
   const FC = window.FC, u = FC.u, store = FC.store;
   const $ = id => document.getElementById(id);
 
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  /* 轮询间隔：有新内容时 800ms（跟手），连续 3 次无新内容后退避到 1800ms（省电省 CPU）。
-     这里的轮询只是读一个几 KB 的文本文件，单次极快，且自适应退避，不会造成卡顿。 */
   const POLL_ACTIVE = 800;
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
+  const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
 
   const stt = FC.stt = {
     rec: null,
     listening: false,
-    _shouldListen: false,   // 期望状态：用于 Web Speech onend 自动重启
-    _engineActive: null,    // 'modern' | 'legacy' | 'web'（实际正在用的引擎）
+    _shouldListen: false,
+    _engineActive: null,
     finalText: '',
-    interimText: '',        // 浏览器在线识别的临时文本
-    segments: [],           // { text, t } 用于带时间戳导出
+    interimText: '',
+    segments: [],
     _startTs: 0,
-    autoWithRec: true,      // 录像时自动转写（可在面板关闭）
+    autoWithRec: true,
     _offlineHinted: false,
 
-    /* 运行时状态 */
     _workerPromise: null,
     _pollTimer: null,
     _polling: false,
     _lineOffset: 0,
     _idlePolls: 0,
+    _lastDiag: '',
+    _hintShown: false,
 
-    /* 是否有可用的离线识别（打包版 + PowerShell 权限），实时检测（不缓存） */
     hasOffline() { return u.tauriReady(); },
 
     async waitReady(maxMs = 2500) {
@@ -6531,7 +6536,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     available() { return this.hasOffline() || !!SR; },
 
-    /* ---------- PowerShell 调用 ---------- */
     async invokePowerShell(script) {
       const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
         + u.encodePowerShell(script);
@@ -6547,7 +6551,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       return String(result == null ? '' : result);
     },
 
-    /* 导出为 txt：带 BOM 头保证 Windows 记事本正确显示中文 */
     exportTxt(withTs) {
       const text = (this.finalText || '').trim();
       if (!text) { u.toast('暂无转写内容可导出', 'info'); return; }
@@ -6570,7 +6573,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       u.toast('已导出 TXT 文档', 'success', 1800);
     },
 
-    /* 把当前转写文本作为一个静态字幕片段加入字幕轨（在播放头位置） */
     addToTimeline() {
       const text = (this.finalText || '').trim();
       if (!text) { u.toast('暂无转写内容', 'info'); return; }
@@ -6594,26 +6596,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       this.interimText = '';
       this.segments = [];
       this._startTs = this.listening ? Date.now() : 0;
+      this._hintShown = false;
       this.render();
     },
 
-    /* =====================================================================
-     *  离线流式识别：长驻进程写文件，前端轮询读新行
-     * ===================================================================== */
-
-    /* 清理上一轮残留：杀掉孤儿进程、清空输出与停止标志文件 */
-    _resetScript() {
-      return `
-$pidf = Join-Path $env:TEMP 'fc-stt.pid'
-if (Test-Path -LiteralPath $pidf) {
-  $id = Get-Content -LiteralPath $pidf -ErrorAction SilentlyContinue
-  if ($id) { try { Stop-Process -Id ([int]$id) -Force -ErrorAction SilentlyContinue } catch {} }
-  Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue
-}
-Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-out.txt') -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt.stop') -Force -ErrorAction SilentlyContinue
-`;
-    },
+    /* ---------- 生成 PowerShell 脚本 ---------- */
 
     /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险 */
     _stopScript() {
@@ -6640,8 +6627,6 @@ try {
 `;
     },
 
-    /* 现代引擎用的 C# 源码（流式：每识别一句立刻写文件，直到出现停止标志文件）。
-       注意：用数组 join 生成，避免在 JS 模板字符串里出现 PowerShell 反引号转义问题。 */
     _csharpSource() {
       return [
         'using System;',
@@ -6690,8 +6675,12 @@ try {
       ].join('\n');
     },
 
-    /* 长驻识别进程脚本：先尝试现代引擎（仅需 Windows.Media.winmd），失败自动降级 SAPI。
-       每行输出一种：ENG:<engine>（状态，不进文本）/ ERR:<msg>（致命错误）/ 正常句子。 */
+    /* 长驻识别进程脚本：
+       - 启动时自清理（杀上一轮孤儿进程、清空输出文件）→ 省去前端额外一次 PS 调用，启动更快
+       - 现代引擎失败过则写标记文件，下次直接跳过，避免重复 csc 编译拖慢启动
+       - 先尝试现代引擎（找到 Windows.Media.winmd 才尝试），失败自动降级 SAPI
+       - SAPI 用同步 Recognize() 循环（不依赖事件泵），并输出 DBG 诊断行
+       行协议：ENG:<engine> / ERR:<msg>（致命）/ DBG:<msg>（诊断，不进文本）/ 正常句子 */
     _workerScript() {
       const cs = this._csharpSource();
       return `
@@ -6699,8 +6688,16 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed.flag'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
+
+# ---- 自清理：杀掉上一轮残留的孤儿进程，清空输出/停止文件 ----
+if (Test-Path -LiteralPath $pidf) {
+  $old = Get-Content -LiteralPath $pidf -ErrorAction SilentlyContinue
+  if ($old) { try { Stop-Process -Id ([int]$old) -Force -ErrorAction SilentlyContinue } catch {} }
+}
+Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue
 try { [System.IO.File]::WriteAllText($script:out, '', $utf8) } catch {}
 if (Test-Path -LiteralPath $script:stop) { try { Remove-Item -LiteralPath $script:stop -Force } catch {} }
 try { [System.IO.File]::WriteAllText($pidf, [string]$PID, [System.Text.Encoding]::ASCII) } catch {}
@@ -6710,10 +6707,16 @@ function emit($s) {
   try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } catch {}
 }
 
-# 现代引擎门槛：只需 Windows.Media.winmd（语音类型所在元数据）。
-# 不再要求聚合的 Windows.winmd —— 很多精简系统缺它，但并不影响现代引擎编译运行。
-$wmDir   = Join-Path $env:WINDIR 'System32\\WinMetadata'
-$useModern = Test-Path -LiteralPath (Join-Path $wmDir 'Windows.Media.winmd')
+# ---- 探测 WinMetadata：找到哪些 winmd，决定能否用现代引擎 ----
+$wmDir = Join-Path $env:WINDIR 'System32\\WinMetadata'
+$found = @()
+foreach ($f in @('Windows.Media.winmd','Windows.winmd','Windows.Foundation.winmd','Windows.Globalization.winmd')) {
+  if (Test-Path -LiteralPath (Join-Path $wmDir $f)) { $found += $f }
+}
+emit ('DBG:winmd=' + $(if ($found.Count -eq 0) { '(none)' } else { $found -join ',' }))
+$useModern = ($found -contains 'Windows.Media.winmd')
+# 现代引擎之前编译失败过 → 本次直接跳过，避免重复编译拖慢启动（版本变更会换文件名，旧标记自动失效）
+if ($useModern -and (Test-Path -LiteralPath $failFlag)) { $useModern = $false; emit 'DBG:modern_skipped(prev_fail)' }
 
 if ($useModern) {
   try {
@@ -6766,13 +6769,14 @@ ${cs}
     emit 'ENG:modern'
     $res = [FcStt]::Run($script:out, $script:stop)
     if ($res -eq 'ok') { exit 0 }
-    # 'fail' 或异常：落到下方 SAPI
   } catch {
     emit ('ERR:[r12] ' + $_.Exception.Message)
+    # 标记现代引擎失败，下次启动跳过编译（加快启动）
+    try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
 
-# ---- SAPI5 连续识别（离线，流式）：句间静音处自然断句，句子完整不被截断 ----
+# ---- SAPI5 连续识别（离线，流式）：同步 Recognize() 循环 ----
 emit 'ENG:legacy'
 try {
   Add-Type -AssemblyName System.Speech
@@ -6784,23 +6788,34 @@ try {
   emit ('ERR:init ' + $_.Exception.Message)
   exit 1
 }
-$bag = @{ out = $script:out; enc = $utf8; nl = $nl }
-$script:evt = Register-ObjectEvent -InputObject $eng -EventName SpeechRecognized -Action {
-  $r = $EventArgs.Result
-  if ($r -ne $null -and $r.Text) {
-    try { [System.IO.File]::AppendAllText($Event.MessageData.out, ($r.Text + $Event.MessageData.nl), $Event.MessageData.enc) } catch {}
-  }
-} -MessageData $bag
-try { $eng.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple) } catch {
-  emit ('ERR:start ' + $_.Exception.Message)
-  exit 1
-}
+# 诊断：Windows 默认录音设备名（与录像设备对比可发现“设备不匹配”）
+try {
+  $defRec = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Multimedia\\Sound Mapper' -ErrorAction SilentlyContinue).Record
+  if (-not $defRec) { $defRec = '(未读取到)' }
+  emit ('DBG:default_rec_device=' + $defRec)
+} catch { emit 'DBG:default_rec_device=(读取失败)' }
+# InitialSilenceTimeout：静音 4 秒就让 Recognize() 返回 null，便于循环检查停止标志
+$eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(4)
+$eng.BabbleTimeout = [TimeSpan]::FromSeconds(10)
+$silenceTicks = 0
 while (-not (Test-Path -LiteralPath $script:stop)) {
-  Start-Sleep -Milliseconds 250
+  $r = $null
+  try { $r = $eng.Recognize() } catch {
+    emit ('DBG:recognize_err ' + $_.Exception.Message)
+    Start-Sleep -Milliseconds 500
+    continue
+  }
+  if ($r -and $r.Text) {
+    $silenceTicks = 0
+    emit $r.Text
+  } else {
+    $silenceTicks++
+    # 每 5 次静默超时（约 20 秒）吐一次心跳，供前端判断“在听但没识别到”
+    if ($silenceTicks % 5 -eq 0) { emit ('DBG:silence ' + $silenceTicks) }
+  }
 }
 try { $eng.RecognizeAsyncCancel() } catch {}
-Start-Sleep -Milliseconds 200
-try { Unregister-Event -SourceIdentifier $script:evt.Name -ErrorAction SilentlyContinue } catch {}
+Start-Sleep -Milliseconds 150
 try { $eng.Dispose() } catch {}
 exit 0
 `;
@@ -6812,26 +6827,25 @@ exit 0
       this._lineOffset = 0;
       this._polling = false;
       this._engineActive = null;
+      this._lastDiag = '';
+      this._hintShown = false;
       this.clearErr();
       this._startTs = Date.now();
       this.syncBtn();
-      // 先清理上一轮残留（杀孤儿进程 + 清空文件），忽略失败
-      try { await this.invokePowerShell(this._resetScript()); } catch (e) {}
+      // 注意：不再先单独调用 _resetScript()——worker 启动时会自清理孤儿进程与文件，
+      // 省去一次 PowerShell 冷启动，显著加快“开始转写”的响应速度。
       this.setStatus('正在启动离线识别…', 'ok');
-      // 启动长驻识别进程（不 await：它会一直跑到停止）
       this._workerPromise = this.invokePowerShell(this._workerScript()).then(
         () => { if (this.listening) this._handleWorkerExit(); },
         (err) => { if (this.listening) this._handleWorkerExit((err && err.message) || String(err)); }
       );
-      // 开始轮询输出文件
-      this._pollTimer = setTimeout(() => this._poll(), 500);
+      this._pollTimer = setTimeout(() => this._poll(), 300);
       if (!this._offlineHinted) {
         this._offlineHinted = true;
         u.toast('为保证纯离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 5000);
       }
     },
 
-    /* worker 在仍应聆听时意外退出（崩溃/被系统杀），优雅收尾 */
     _handleWorkerExit(errMsg) {
       this._stopPolling();
       this.listening = false;
@@ -6857,7 +6871,6 @@ exit 0
       catch (e) { return ''; }
     },
 
-    /* 处理一批新行：ENG/ERR 为控制行，其余为识别出的句子 */
     _applyChunk(chunk) {
       let got = false;
       const lines = String(chunk || '').split(/\r?\n/);
@@ -6866,6 +6879,7 @@ exit 0
         if (!ln) continue;
         if (ln.indexOf('ENG:') === 0) { this._onEngine(ln.slice(4)); continue; }
         if (ln.indexOf('ERR:') === 0) { this._onFatal(ln.slice(4)); continue; }
+        if (ln.indexOf('DBG:') === 0) { this._onDiag(ln.slice(4)); continue; }
         const clean = ln.trim();
         if (!clean) continue;
         if (this.finalText) this.finalText += '\n';
@@ -6886,8 +6900,21 @@ exit 0
       if (!this.listening) return;
       if (got) { this._idlePolls = 0; this.render(); }
       else { this._idlePolls++; }
+      this._maybeSilenceHint();
       const delay = this._idlePolls >= IDLE_BACKOFF_AFTER ? POLL_IDLE : POLL_ACTIVE;
       this._pollTimer = setTimeout(() => this._poll(), delay);
+    },
+
+    /* 聆听超过 SILENCE_HINT_MS 仍无文字 → 提示可能的设备/音量问题（只提示一次） */
+    _maybeSilenceHint() {
+      if (this._hintShown || !this.listening || this.finalText.trim()) return;
+      if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
+      this._hintShown = true;
+      let hint = '已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
+      if (this._lastDiag) hint += '（诊断：' + this._lastDiag + '）';
+      hint += ' 请检查：①麦克风未静音；②Windows「默认录音设备」与录像所用设备一致（右键任务栏喇叭 → 声音设置 → 输入）。';
+      this.setStatus(hint, 'error');
+      u.toast(hint, 'error', 7000);
     },
 
     async _flushRead() {
@@ -6904,6 +6931,11 @@ exit 0
       this.setStatus('正在聆听… · ' + (labels[name] || name), 'ok');
     },
 
+    _onDiag(msg) {
+      this._lastDiag = msg;
+      try { console.log('[stt]', 'DBG:', msg); } catch (e) {}
+    },
+
     _onFatal(msg) {
       if (!this.listening) return;
       this.listening = false;
@@ -6912,7 +6944,6 @@ exit 0
       this.setStatus('识别出错：' + msg, 'error');
       u.toast('语音识别出错：' + msg, 'error', 6000);
       this.syncBtn();
-      // 结束 worker
       this.invokePowerShell(this._stopScript()).catch(() => {});
     },
 
@@ -6982,7 +7013,6 @@ exit 0
       this.render();
     },
 
-    /* ---------- 公共入口 ---------- */
     async start() {
       if (this.listening) return;
       const ready = await this.waitReady(1500);
@@ -7026,7 +7056,6 @@ exit 0
       if (this.listening) this.stop(); else this.start();
     },
 
-    /* ---------- UI ---------- */
     setStatus(text, type) {
       const el = $('stt-status');
       if (el) {
