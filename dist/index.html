@@ -1504,7 +1504,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       await new Promise((resolve, reject) => {
         const to = setTimeout(() => reject(new Error('视频加载超时，可能是浏览器不支持的编码格式')), 20000);
         el.onloadedmetadata = () => { clearTimeout(to); resolve(); };
-        el.onerror = () => { clearTimeout(to); reject(new Error('当前环境无法解码该视频格式')); };
+        el.onerror = () => { clearTimeout(to); reject(new Error('当前环境无法解码该视频格式（多为 H.264/HEVC 解码器缺失）。请重新录像（已自动改用可解码的格式），或为系统安装对应解码器')); };
       });
       const hint = opts && opts.durationHint > 0 ? opts.durationHint : 0;
       let duration = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
@@ -4187,7 +4187,6 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
   // 不支持 MP4 封装的老内核会自动 fallback 到 WebM/VP8。
   const MIMES = [
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/mp4',
     'video/webm;codecs=vp8,opus',
     'video/webm;codecs=vp9,opus',
     'video/webm'
@@ -4203,18 +4202,25 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 
     pickMime(silent) {
       if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+      // 关键：能“录制”不等于能“解码播放”。MediaRecorder.isTypeSupported 只保证编码，
+      // 而导入时间轴 / 扩展屏 / 导出都靠 <video> 解码。某些环境（如 WebView2 更新后）
+      // 能录 MP4/H.264 却解不了 H.264，导致“录像导入失败：无法解码该视频格式”。
+      // 因此候选必须同时满足：isTypeSupported（能录）且 video.canPlayType 非空（能播）。
+      const v = this._probeVideo || (this._probeVideo = document.createElement('video'));
+      const usable = m => {
+        try { return MediaRecorder.isTypeSupported(m) && !!v.canPlayType(m); } catch (e) { return false; }
+      };
       if (silent) {
         // 纯视频容器（不带音频编解码器），避免播放器解析空音轨容器时插噪点
         const videoOnly = [
           'video/mp4;codecs=avc1.42E01E',
-          'video/mp4',
           'video/webm;codecs=vp9',
           'video/webm;codecs=vp8',
           'video/webm'
         ];
-        return videoOnly.find(m => MediaRecorder.isTypeSupported(m)) || '';
+        return videoOnly.find(usable) || '';
       }
-      return MIMES.find(m => MediaRecorder.isTypeSupported(m)) || '';
+      return MIMES.find(usable) || '';
     },
 
     async listAudioInputs() {
@@ -6445,100 +6451,80 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     },
 
     /* Windows 现代离线识别（Windows.Media.SpeechRecognition / WinRT）。
-     * 相比 System.Speech（SAPI5 旧引擎），使用深度学习本地模型，中文准确率大幅提升。
-     * 当系统关闭「联机语音识别」时为纯离线；开启时会走云端（更准但需联网）。
-     * 引擎在句间静音处自动断句，不硬切。输出 'R:<base64>' / 出错 'E:<base64>'。
-     * 注意：WinRT 异步调用需用 AsTask 桥接，PowerShell 5.1 下用反射取泛型方法。 */
+     * 准确率远高于 System.Speech（SAPI5）；关闭系统「联机语音识别」后纯离线。
+     * 实现方式：PowerShell 内联编译一段 C#（Add-Type）再调用 WinRT。
+     * 原因：PowerShell 对 WinRT 投影不完整（Constraints 只得到 System.__ComObject，
+     * 无法调用 Add/Append），而 C# 有完整投影，Constraints.Add 是标准写法。
+     * 编译产物缓存到 %TEMP%\fc-stt-r6.dll，之后每段直接加载，不重复编译。
+     * 输出 'R:<base64>' / 出错 'E:<base64>'。 */
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r5'",
+        "$ver = 'r6'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
+        "$dll = Join-Path $env:TEMP 'fc-stt-r6.dll'",
         'try {',
-        '  Add-Type -AssemblyName System.Runtime.WindowsRuntime',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognizer, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognitionResult, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognitionScenario, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Media.SpeechRecognition.SpeechRecognitionResultStatus, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime] | Out-Null',
-        '  [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime] | Out-Null',
-        '} catch {',
-        "  EmitErr('现代引擎加载失败：' + $_.Exception.Message);",
-        '  exit',
-        '}',
-        "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]",
-        'function Await($op, $resultType, $ms = 15000) {',
-        '  $m = $asTaskGeneric.MakeGenericMethod($resultType)',
-        '  $t = $m.Invoke($null, @($op))',
-        '  if ($t.Wait($ms)) { return $t.Result }',
-        '  return $null',
-        '}',
-        // 先用 zh-CN 识别器；若系统中文语音识别组件缺失，再退回系统默认语言的识别器
-        '$sr = $null',
-        "$compileErr = ''",
-        "$targets = @('zh-CN', '__default__')",
-        'foreach ($lng in $targets) {',
-        '  $cand = $null',
-        '  try {',
-        "    if ($lng -ne '__default__') {",
-        '      $lang = New-Object -TypeName Windows.Globalization.Language -ArgumentList $lng',
-        '      $cand = New-Object -TypeName Windows.Media.SpeechRecognition.SpeechRecognizer -ArgumentList $lang',
-        '    } else {',
-        '      $cand = New-Object -TypeName Windows.Media.SpeechRecognition.SpeechRecognizer',
-        '    }',
-        "    $c = New-Object -TypeName Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint -ArgumentList ([Windows.Media.SpeechRecognition.SpeechRecognitionScenario]::Dictation), 'dict'",
-        // WinRT 的 Constraints 是 IVector<T>，在不同 PowerShell/投影环境下暴露的方法名不同：
-        // 依次尝试 Add / IList 强转 Add / Append，全部失败才报错
-        '    $col = $cand.Constraints',
-        '    $added = $false',
-        '    $addErr = ""',
-        '    try { [void]$col.Add($c); $added = $true } catch { $addErr = $addErr + "Add: " + $_.Exception.Message + "; " }',
-        '    if (-not $added) {',
+        '  if (Test-Path $dll) {',
+        '    Add-Type -Path $dll',
+        '  } else {',
+        '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
+        '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
+        "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
+        "    $src = @'",
+        'using System;',
+        'using System.Text;',
+        'using Windows.Globalization;',
+        'using Windows.Media.SpeechRecognition;',
+        'public static class FcStt {',
+        '  static string Msg(Exception ex) {',
+        '    while (ex is AggregateException && ex.InnerException != null) ex = ex.InnerException;',
+        '    return ex.GetType().Name + ": " + ex.Message;',
+        '  }',
+        '  public static string Run(int seconds) {',
+        '    string errs = "";',
+        '    string[] tags = new string[] { "zh-CN", "" };',
+        '    for (int i = 0; i < tags.Length; i++) {',
+        '      string tag = tags[i];',
+        '      string name = (tag.Length > 0) ? tag : "default";',
+        '      SpeechRecognizer rec = null;',
+        '      StringBuilder sb = new StringBuilder();',
+        '      string recErr = "";',
         '      try {',
-        '        $ilist = [System.Collections.Generic.IList[Windows.Media.SpeechRecognition.SpeechRecognitionConstraint]]$col',
-        '        $ilist.Add($c); $added = $true',
-        '      } catch { $addErr = $addErr + "IList: " + $_.Exception.Message + "; " }',
+        '        rec = (tag.Length > 0) ? new SpeechRecognizer(new Language(tag)) : new SpeechRecognizer();',
+        '        rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
+        '        var comp = rec.CompileConstraintsAsync().AsTask();',
+        '        if (!comp.Wait(8000)) { errs += name + ": compile timeout; "; continue; }',
+        '        if (comp.Result.Status != SpeechRecognitionResultStatus.Success) { errs += name + ": " + comp.Result.Status + "; "; continue; }',
+        '        DateTime deadline = DateTime.UtcNow.AddSeconds(seconds);',
+        '        while (DateTime.UtcNow < deadline) {',
+        '          try {',
+        '            var t = rec.RecognizeAsync().AsTask();',
+        '            if (!t.Wait(12000)) break;',
+        '            var r = t.Result;',
+        '            if (r != null && !String.IsNullOrEmpty(r.Text)) sb.AppendLine(r.Text);',
+        '          } catch (Exception ex) { recErr = Msg(ex); break; }',
+        '        }',
+        '        if (sb.Length == 0 && recErr.Length > 0) { errs += name + ": " + recErr + "; "; continue; }',
+        '        return "R:" + sb.ToString();',
+        '      } catch (Exception ex) {',
+        '        errs += name + ": " + Msg(ex) + "; ";',
+        '      } finally {',
+        '        if (rec != null) { try { rec.Dispose(); } catch { } }',
+        '      }',
         '    }',
-        '    if (-not $added) {',
-        '      try { [void]$col.Append($c); $added = $true } catch { $addErr = $addErr + "Append: " + $_.Exception.Message + "; " }',
-        '    }',
-        '    if (-not $added) { throw ("无法添加听写约束，Constraints 类型=" + $col.GetType().FullName + "；" + $addErr) }',
-        '    $op = $cand.CompileConstraintsAsync()',
-        '    $cr = Await $op ([Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult]) 8000',
-        "    if ($cr -eq $null) { throw '约束编译超时' }",
-        '    if ($cr.Status -ne [Windows.Media.SpeechRecognition.SpeechRecognitionResultStatus]::Success) { throw ("约束编译失败：" + $cr.Status) }',
-        '    $sr = $cand',
-        '    break',
-        '  } catch {',
-        '    $compileErr = $compileErr + $lng + " -> " + $_.Exception.GetType().Name + ": " + $_.Exception.Message + "; "',
-        '    if ($cand) { try { $cand.Dispose() } catch {} }',
+        '    return "E:" + errs;',
         '  }',
         '}',
-        'if ($sr -eq $null) {',
-        "  EmitErr('现代识别引擎初始化失败（' + $compileErr + '）。若提示 TopicLanguageNotSupported，请到「设置 → 时间和语言 → 语言」为「中文（简体）」添加「语音识别」；若提示拒绝访问，请在「隐私和安全性 → 语音/麦克风」中允许桌面应用访问。');",
-        '  exit',
-        '}',
-        '$out = New-Object System.Collections.ArrayList',
-        '$deadline = [DateTime]::UtcNow.AddSeconds(' + CHUNK_SEC + ')',
-        "$recErr = ''",
-        'while ([DateTime]::UtcNow -lt $deadline) {',
-        '  $r = $null',
-        '  try {',
-        '    $op = $sr.RecognizeAsync()',
-        '    $r = Await $op ([Windows.Media.SpeechRecognition.SpeechRecognitionResult]) 12000',
-        '  } catch {',
-        '    $recErr = $_.Exception.GetType().Name + ": " + $_.Exception.Message',
-        '    break',
+        "'@",
+        "    Add-Type -TypeDefinition $src -Language CSharp -OutputType Library -OutputAssembly $dll -ReferencedAssemblies @('System','System.Core',$rtRef,(Join-Path $wm 'Windows.Foundation.winmd'),(Join-Path $wm 'Windows.Media.winmd'),(Join-Path $wm 'Windows.Globalization.winmd'))",
         '  }',
-        '  if ($r -ne $null -and $r.Text) { [void]$out.Add($r.Text) }',
-        '}',
-        'try { $sr.Dispose() } catch {}',
-        'if ($out.Count -eq 0 -and $recErr -ne "") {',
-        "  EmitErr('识别出错（' + $recErr + '）');",
+        '} catch {',
+        "  EmitErr('C# 识别引擎编译失败：' + $_.Exception.Message);",
         '  exit',
         '}',
-        "  'R:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($out -join [char]10)))"
+        'try { $res = [FcStt]::Run(' + CHUNK_SEC + ') } catch { EmitErr("调用失败：" + $_.Exception.Message); exit }',
+        "if ($res.StartsWith('E:')) { EmitErr($res.Substring(2)); exit }",
+        "  'R:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($res.Substring(2)))"
       ].join('\n');
     },
 
