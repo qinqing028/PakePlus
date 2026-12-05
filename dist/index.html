@@ -1173,6 +1173,17 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 (function () {
   const FC = window.FC, u = FC.u, bus = FC.bus;
 
+  // 记录最近一次 CSP 拦截，用于诊断“媒体加载被安全策略拒绝”的真实原因
+  let lastCsp = '';
+  try {
+    document.addEventListener('securitypolicyviolation', e => {
+      lastCsp = (e.effectiveDirective || e.violatedDirective || '') + ' ← ' + (e.blockedURI || '');
+    });
+  } catch (e) {}
+  const envInfo = () => '来源 ' + location.protocol + '//' + (location.host || '(无host)') +
+    (location.protocol === 'file:' ? '（不透明来源）' : '') +
+    (lastCsp ? '；CSP 拦截：' + lastCsp : '');
+
   const TRACKS = [
     { id: 'text', name: '文字', icon: 'text', color: '#b18cff', accept: '' },
     { id: 'image', name: '图片', icon: 'image', color: '#ffb547', accept: 'image' },
@@ -1503,7 +1514,7 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
       // “Media load rejected by URL safety check”（MediaError 4）拒绝加载。
       const mkErr = (code, msg, me) => {
         const e = new Error('视频加载失败[' + code + '] ' + msg +
-          '。格式：' + (file.type || '未知') + '，大小 ' + ((file.size || 0) / 1048576).toFixed(2) + 'MB');
+          '。格式：' + (file.type || '未知') + '，大小 ' + ((file.size || 0) / 1048576).toFixed(2) + 'MB；' + envInfo());
         e.mediaCode = code;
         e.mediaMessage = me && me.message;
         return e;
@@ -1604,7 +1615,15 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
         const to = setTimeout(() => fail(new Error('MediaSource 加载超时（60 秒）')), 60000);
         el.playsInline = true; el.preload = 'auto';
         el.onerror = () => fail(new Error('MediaSource 播放错误'));
-        try { el.srcObject = ms; } catch (e) { return fail(e); }
+        // 新版 Chromium/WebView2 的 srcObject 只接受 MediaSourceHandle/MediaStream，
+        // 不接受 MediaSource 实例，因此优先用经典的 createObjectURL(mediaSource) 方式。
+        try {
+          el.src = URL.createObjectURL(ms);
+          this._mseUrls = this._mseUrls || [];
+          this._mseUrls.push(el.src);
+        } catch (e) {
+          try { el.srcObject = ms; } catch (e2) { return fail(e2); }
+        }
         ms.addEventListener('sourceopen', () => {
           let sb;
           try { sb = ms.addSourceBuffer(type); } catch (e) { return fail(e); }
@@ -6656,15 +6675,15 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     offlineScriptModern() {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$ver = 'r9'",
+        "$ver = 'r10'",
         'function EmitErr($msg) { ' + "'E:'" + ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("[" + $ver + "] " + $msg)) }',
-        "$dll = Join-Path $env:TEMP 'fc-stt-r9.dll'",
+        "$dll = Join-Path $env:TEMP 'fc-stt-r10.dll'",
         'try {',
         '  if (-not (Test-Path $dll)) {',
         '    Add-Type -AssemblyName System.Runtime.WindowsRuntime',
         '    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location',
         "    $wm = Join-Path $env:WINDIR 'System32\\WinMetadata'",
-        "    $cs = Join-Path $env:TEMP 'fc-stt-r9.cs'",
+        "    $cs = Join-Path $env:TEMP 'fc-stt-r10.cs'",
         "    $src = @'",
         'using System;',
         'using System.Text;',
@@ -6728,9 +6747,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '      }',
         '      return ($cands | Select-Object -First 1)',
         '    }',
-        "    $cscBase = @('/nologo','/target:library','/platform:anycpu',('/out:\"' + $dll + '\"'),('\"' + $cs + '\"'))",
-        "    $refArgs = @()",
-        "    foreach ($r in $refs) { $refArgs += ('/reference:\"' + $r + '\"') }",
+        "    $cscBase = @('/nologo','/target:library','/platform:anycpu',\"/out:$dll\", $cs)",
+        '    $refArgs = @()',
+        '    foreach ($r in $refs) { $refArgs += "/reference:$r" }',
         '    $out = $null',
         '    for ($attempt = 0; $attempt -lt 6; $attempt++) {',
         '      $out = & $csc ($cscBase + $refArgs) 2>&1',
@@ -6744,7 +6763,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         '      $added = $false',
         '      foreach ($m in ($missing | Select-Object -Unique)) {',
         '        $p = Resolve-Ref $m',
-        '        if ($p) { $refArgs += ("/reference:\"" + $p + "\""); $added = $true }',
+        '        if ($p) { $refArgs += "/reference:$p"; $added = $true }',
         '      }',
         '      if (-not $added) { break }',
         '    }',
