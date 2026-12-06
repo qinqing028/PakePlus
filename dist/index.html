@@ -6551,6 +6551,12 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
+    _recognizers: '',
+    _devAfterSwitch: '',
+    _modernLangs: '',
+    _modernRecLang: '',
+    _audioLevel: null,
+    _noAudioWarned: false,
 
     hasOffline() { return u.tauriReady(); },
 
@@ -6632,9 +6638,26 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     /* ---------- 生成 PowerShell 脚本 ---------- */
 
-    /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险 */
-    _stopScript() {
+    /* 恢复被切换的默认录音设备：worker 把切换前的默认设备 id 落盘到 fc-stt-prevdev.txt，
+       停止/异常退出时据此恢复，防止强杀绕过 worker 内的恢复逻辑导致默认设备被留在错误输入上。 */
+    _restoreDevScript() {
       return `
+$prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
+if (Test-Path -LiteralPath $prevf) {
+  $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
+  if ($prev) {
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r14.dll') } catch {}
+    try { [FcAudio]::RestoreDefault($prev) } catch {}
+  }
+  Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
+}
+`;
+    },
+
+    /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险。
+       先恢复被切换的默认录音设备，避免强杀绕过 worker 内恢复逻辑。 */
+    _stopScript() {
+      return this._restoreDevScript() + `
 '' | Set-Content -LiteralPath (Join-Path $env:TEMP 'fc-stt.stop') -Encoding ASCII -ErrorAction SilentlyContinue
 $pidf = Join-Path $env:TEMP 'fc-stt.pid'
 if (Test-Path -LiteralPath $pidf) {
@@ -6738,6 +6761,7 @@ try {
         '    UTF8Encoding enc = new UTF8Encoding(false);',
         '    try { File.AppendAllText(outFile, "DBG:devices=" + FcAudio.ListCapture() + "\\n", enc); } catch {}',
         '    string prev = FcAudio.GetDefaultCaptureId();',
+        '    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt"), prev ?? "", enc); } catch {}',
         '    if (!string.IsNullOrEmpty(deviceName)) {',
         '      string r = FcAudio.SetDefaultByName(deviceName);',
         '      try { File.AppendAllText(outFile, "DBG:device_switch=" + r + "\\n", enc); } catch {}',
@@ -6749,6 +6773,12 @@ try {
         '        SpeechRecognizer rec = null;',
         '        try {',
         '          rec = (tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
+        '          try {',
+        '            var sb = new StringBuilder();',
+        '            foreach (var l in SpeechRecognizer.SupportedTopicLanguages) { sb.Append(l.LanguageTag).Append("|"); }',
+        '            File.AppendAllText(outFile, "DBG:modern_langs=" + sb.ToString() + "\\n", enc);',
+        '          } catch (Exception ex) { try { File.AppendAllText(outFile, "DBG:modern_langs=(err) " + ex.Message + "\\n", enc); } catch {} }',
+        '          try { File.AppendAllText(outFile, "DBG:modern_rec_lang=" + (rec.CurrentLanguage != null ? rec.CurrentLanguage.LanguageTag : "(null)") + "\\n", enc); } catch {}',
         '          rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
         '          var ct = rec.CompileConstraintsAsync().AsTask();',
         '          if (!ct.Wait(8000) || ct.Result.Status != SpeechRecognitionResultStatus.Success) { if (rec != null) rec.Dispose(); continue; }',
@@ -6758,7 +6788,7 @@ try {
         '              var t = rec.RecognizeAsync().AsTask();',
         '              if (t.Wait(7000) && t.Result != null) txt = t.Result.Text;',
         '            } catch (Exception ex) {',
-        '              try { File.AppendAllText(outFile, "ERR:[r13] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              try { File.AppendAllText(outFile, "ERR:[r14] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '              continue;',
         '            }',
         '            if (!string.IsNullOrEmpty(txt)) {',
@@ -6768,13 +6798,14 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r13] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r14] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
         '      return "fail";',
         '    } finally {',
         '      FcAudio.RestoreDefault(prev);',
+        '      try { File.Delete(Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt")); } catch {}',
         '    }',
         '  }',
         '}'
@@ -6795,8 +6826,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r13.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r13.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r14.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r14.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6837,7 +6868,7 @@ if ($useModern) {
     $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r13.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r14.cs'
       $src = @'
 ${cs}
 '@
@@ -6900,23 +6931,34 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r13] ' + $_.Exception.Message)
+    emit ('ERR:[r14] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
 
 # ---- SAPI5 continuous recognition (sync Recognize loop, no event pump) ----
 emit 'ENG:legacy'
-# align default capture device with the recorder device (only if DLL compiled)
+# 列出已安装的桌面识别器（确认 zh-CN 引擎存在），结果回显到 UI 便于诊断
+try {
+  $recogs = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | ForEach-Object { $_.Culture.Name })
+  emit ('DBG:recognizers=' + ($recogs -join ','))
+} catch { emit ('DBG:recognizers=(err) ' + $_.Exception.Message) }
+# 若 DLL 已编译，把默认录音设备切到录像用的同一设备（与录像对齐）
 if (Test-Path -LiteralPath $script:dllPath) {
-  # Add-Type 独立 try：现代引擎失败降级到此分支时 DLL 可能已加载，重复加载会抛"类型已存在"，忽略即可
   try { Add-Type -Path $script:dllPath } catch {}
   try {
     $script:prevDev = [FcAudio]::GetDefaultCaptureId()
+    try { [System.IO.File]::WriteAllText((Join-Path $env:TEMP 'fc-stt-prevdev.txt'), $script:prevDev, $utf8) } catch {}
     if ($targetDev) {
       $r = [FcAudio]::SetDefaultByName($targetDev)
       emit ('DBG:device_switch=' + $r)
       Start-Sleep -Milliseconds 500
+      # 验证切换是否真的生效：重读默认设备名
+      try {
+        $defRec2 = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Multimedia\\Sound Mapper' -ErrorAction SilentlyContinue).Record
+        if (-not $defRec2) { $defRec2 = '(未读取到)' }
+        emit ('DBG:default_after_switch=' + $defRec2)
+      } catch {}
     }
   } catch { emit ('DBG:device_switch_err ' + $_.Exception.Message) }
 }
@@ -6939,6 +6981,7 @@ try {
 $eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(8)
 $eng.BabbleTimeout = [TimeSpan]::FromSeconds(15)
 $silenceTicks = 0
+$audioZeroTicks = 0
 while (-not (Test-Path -LiteralPath $script:stop)) {
   $r = $null
   try { $r = $eng.Recognize() } catch {
@@ -6948,16 +6991,25 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
   }
   if ($r -and $r.Text) {
     $silenceTicks = 0
+    $audioZeroTicks = 0
     emit $r.Text
   } else {
     $silenceTicks++
-    if ($silenceTicks % 4 -eq 0) { emit ('DBG:silence ' + $silenceTicks) }
+    $lvl = 0
+    try { $lvl = [int]$eng.AudioLevel } catch {}
+    if ($lvl -le 0) { $audioZeroTicks++ } else { $audioZeroTicks = 0 }
+    emit ('DBG:silence ' + $silenceTicks + ' audio=' + $lvl)
+    if ($audioZeroTicks -ge 3) {
+      emit 'DBG:no_audio_signal=1'
+      $audioZeroTicks = 0
+    }
   }
 }
 try { $eng.RecognizeAsyncCancel() } catch {}
 Start-Sleep -Milliseconds 150
 try { $eng.Dispose() } catch {}
 if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
+try { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-prevdev.txt') -Force -ErrorAction SilentlyContinue } catch {}
 exit 0
 `;
     },
@@ -7028,6 +7080,12 @@ exit 0
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
+      this._recognizers = '';
+      this._devAfterSwitch = '';
+      this._modernLangs = '';
+      this._modernRecLang = '';
+      this._audioLevel = null;
+      this._noAudioWarned = false;
       this.clearErr();
       this._startTs = Date.now();
       this.syncBtn();
@@ -7052,6 +7110,7 @@ exit 0
       this._stopPolling();
       this.listening = false;
       this._engineActive = null;
+      this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (errMsg) {
         this.setStatus('离线识别已退出：' + errMsg + '（请在 PakePlus 中允许 run_command）', 'error');
         u.toast('语音识别已退出：' + errMsg, 'error', 5000);
@@ -7113,11 +7172,16 @@ exit 0
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
       let hint = '已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
+      if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
+      if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
+      if (this._modernRecLang) hint += ' 当前识别语言=' + this._modernRecLang;
+      if (this._recognizers) hint += ' 已装桌面识别器=' + this._recognizers;
       if (this.targetDevice) hint += '（目标设备：' + this.targetDevice + '；切换结果：' + (this._devSwitch || '未执行') + '）';
-      if (this._devList) hint += ' 系统录音设备：' + this._devList;
-      hint += ' 请检查：①麦克风未静音；②Windows「默认录音设备」与录像所用设备一致（右键任务栏喇叭 → 声音设置 → 输入）。';
+      if (this._devAfterSwitch) hint += ' 切换后默认设备=' + this._devAfterSwitch;
+      if (this._devList) hint += ' 系统录音设备=' + this._devList;
+      hint += ' 请检查：①麦克风未静音；②Windows「默认录音设备」与所用麦一致（右键任务栏喇叭 → 声音设置 → 输入）；③设置 → 隐私 → 麦克风 → 允许桌面应用访问麦克风（开启）。';
       this.setStatus(hint, 'error');
-      u.toast(hint, 'error', 7000);
+      u.toast(hint, 'error', 9000);
     },
 
     async _flushRead() {
@@ -7138,6 +7202,24 @@ exit 0
       this._lastDiag = msg;
       try { console.log('[stt]', 'DBG:', msg); } catch (e) {}
       if (msg.indexOf('devices=') === 0) { this._devList = msg.slice(8); return; }
+      if (msg.indexOf('recognizers=') === 0) { this._recognizers = msg.slice('recognizers='.length); return; }
+      if (msg.indexOf('default_after_switch=') === 0) { this._devAfterSwitch = msg.slice('default_after_switch='.length); return; }
+      if (msg.indexOf('modern_langs=') === 0) { this._modernLangs = msg.slice('modern_langs='.length); return; }
+      if (msg.indexOf('modern_rec_lang=') === 0) { this._modernRecLang = msg.slice('modern_rec_lang='.length); return; }
+      if (msg.indexOf('silence ') === 0) {
+        const m = msg.match(/audio=(-?\d+)/);
+        if (m) this._audioLevel = parseInt(m[1], 10);
+        return;
+      }
+      if (msg.indexOf('no_audio_signal=1') === 0) {
+        if (!this._noAudioWarned && this.listening) {
+          this._noAudioWarned = true;
+          const t = '未检测到麦克风输入信号（电平持续为 0）。请检查：①麦克风未静音；②Windows「默认录音设备」是否为你正在说话的麦；③设置 → 隐私和安全性 → 麦克风 → 「允许桌面应用访问麦克风」是否开启。';
+          this.setStatus(t, 'error');
+          u.toast('语音转写：' + t, 'error', 9000);
+        }
+        return;
+      }
       if (msg.indexOf('device_switch=') === 0) {
         const st = msg.slice(14);
         this._devSwitch = st;
