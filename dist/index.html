@@ -7060,6 +7060,11 @@ public static class FcVosk {
       foreach (string sub in Directory.GetDirectories(dir)) {
         if (Directory.Exists(Path.Combine(sub, "am"))) return sub;
       }
+      string parent = Path.GetDirectoryName(dir);
+      if (!string.IsNullOrEmpty(parent)) {
+        string[] pd = Directory.GetDirectories(parent, "vosk-model*");
+        if (pd != null && pd.Length > 0) return pd[0];
+      }
     } catch {}
     return null;
   }
@@ -7266,9 +7271,17 @@ if ($env:FC_STT_VOSK) { $vCands += $env:FC_STT_VOSK }
 try { $vCands += (Join-Path ([System.IO.Directory]::GetCurrentDirectory()) 'vosk') } catch {}
 try { $vCands += (Join-Path $env:LOCALAPPDATA 'FC-STT\\vosk') } catch {}
 try { $vCands += (Join-Path $env:TEMP 'fc-stt-vosk') } catch {}
+# 兼容两种布局：<dir>\\libvosk.dll 或 <dir>\\vosk\\libvosk.dll（wheel 解压后多一层）
+$voskDllFound = ''
 foreach ($vc in $vCands) {
-  try { if ($vc -and (Test-Path -LiteralPath (Join-Path $vc 'libvosk.dll'))) { $voskDir = $vc; break } } catch {}
+  if (-not $vc) { continue }
+  foreach ($sub in @('', 'vosk')) {
+    $p = if ($sub) { Join-Path (Join-Path $vc $sub) 'libvosk.dll' } else { Join-Path $vc 'libvosk.dll' }
+    try { if (Test-Path -LiteralPath $p) { $voskDllFound = $p; break } } catch {}
+  }
+  if ($voskDllFound) { break }
 }
+if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($voskDir) {
   try {
