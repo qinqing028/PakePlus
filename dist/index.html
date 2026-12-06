@@ -6557,6 +6557,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _modernLangs: '',
     _modernRecLang: '',
     _modernCompile: '',
+    _privacy: '',
     _sapiMissing: false,
     _noZh: false,
     _audioLevel: null,
@@ -6650,7 +6651,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r16.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r17.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6695,6 +6696,7 @@ try {
         'using Windows.Media.Devices;',
         'using Windows.Globalization;',
         'using Windows.Media.SpeechRecognition;',
+        'using Microsoft.Win32;',
         '',
         '/* FcAudio: switch/restore Windows default capture device (undocumented IPolicyConfig COM).',
         '   Aligns STT input with the recorder device so the user own mic is recognized. */',
@@ -6773,8 +6775,22 @@ try {
         '    } catch {}',
         '    return null;',
         '  }',
+        '  /* WinRT SpeechRecognizer requires the speech privacy policy to be accepted first.',
+        '     Non-packaged desktop apps never get the consent dialog, so accept it directly. */',
+        '  static void AcceptSpeechPrivacy() {',
+        '    string[] keys = new string[] {',
+        '      @"Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy",',
+        '      @"SOFTWARE\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy"',
+        '    };',
+        '    foreach (string key in keys) {',
+        '      try { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(key)) { if (k != null) k.SetValue("HasAccepted", 1, RegistryValueKind.DWord); } } catch {}',
+        '      try { using (RegistryKey k = Registry.LocalMachine.CreateSubKey(key)) { if (k != null) k.SetValue("HasAccepted", 1, RegistryValueKind.DWord); } } catch {}',
+        '    }',
+        '  }',
         '  public static string Run(string outFile, string stopFile, string deviceName) {',
         '    UTF8Encoding enc = new UTF8Encoding(false);',
+        '    AcceptSpeechPrivacy();',
+        '    try { File.AppendAllText(outFile, "DBG:privacy_accepted=1\\n", enc); } catch {}',
         '    try { File.AppendAllText(outFile, "DBG:devices=" + FcAudio.ListCapture() + "\\n", enc); } catch {}',
         '    try {',
         '      string pf = Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt");',
@@ -6816,7 +6832,7 @@ try {
         '              var rr = WaitOp(rec.RecognizeAsync(), 7000);',
         '              if (rr != null) txt = rr.Text;',
         '            } catch (Exception ex) {',
-        '              try { File.AppendAllText(outFile, "ERR:[r16] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              try { File.AppendAllText(outFile, "ERR:[r17] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '              continue;',
         '            }',
         '            if (!string.IsNullOrEmpty(txt)) {',
@@ -6826,7 +6842,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r16] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r17] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6854,8 +6870,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r16.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r16.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r17.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r17.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6887,13 +6903,25 @@ emit ('DBG:target_device=' + $(if ($targetDev) { $targetDev } else { '(none)' })
 $useModern = ($found -contains 'Windows.Media.winmd') -or ($found -contains 'Windows.winmd')
 if ($useModern -and (Test-Path -LiteralPath $failFlag)) { $useModern = $false; emit 'DBG:modern_skipped(prev_fail)' }
 
+# 接受 WinRT 语音隐私政策：非打包桌面应用不会弹同意框，必须写注册表，否则识别时报
+# "The speech privacy policy was not accepted prior to attempting a speech recognition."
+$privKeys = @(
+  'HKCU:\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy',
+  'HKLM:\\SOFTWARE\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy'
+)
+foreach ($pk in $privKeys) {
+  try { New-Item -Path $pk -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty -Path $pk -Name HasAccepted -Value 1 -Type DWord -ErrorAction SilentlyContinue } catch {}
+}
+$privVal = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy' -Name HasAccepted -ErrorAction SilentlyContinue).HasAccepted
+emit ('DBG:privacy_reg=' + $(if ($null -eq $privVal) { '(not_set)' } else { $privVal }))
+
 $script:prevDev = ''
 
 if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r16.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r17.cs'
       $src = @'
 ${cs}
 '@
@@ -6958,7 +6986,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r16] ' + $_.Exception.Message)
+    emit ('ERR:[r17] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7137,6 +7165,7 @@ exit 0
       this._modernLangs = '';
       this._modernRecLang = '';
       this._modernCompile = '';
+      this._privacy = '';
       this._sapiMissing = false;
       this._noZh = false;
       this._audioLevel = null;
@@ -7239,6 +7268,7 @@ exit 0
       if (this._sapiMissing) hint += ' 本机缺少 System.Speech 语音组件（SAPI 不可用）。';
       if (this._noZh) hint += ' 系统未安装中文语音识别器。';
       if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
+      if (this._privacy) hint += ' 隐私政策=' + this._privacy + (this._privacy.indexOf('1') < 0 ? '（未接受！需写注册表）' : '');
       if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
       if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
@@ -7276,6 +7306,8 @@ exit 0
       if (msg.indexOf('modern_langs=') === 0) { this._modernLangs = msg.slice('modern_langs='.length); return; }
       if (msg.indexOf('modern_rec_lang=') === 0) { this._modernRecLang = msg.slice('modern_rec_lang='.length); return; }
       if (msg.indexOf('modern_compile=') === 0) { this._modernCompile = msg.slice('modern_compile='.length); return; }
+      if (msg.indexOf('privacy_accepted=') === 0) { this._privacy = 'C#' + msg.slice('privacy_accepted='.length); return; }
+      if (msg.indexOf('privacy_reg=') === 0) { if (this._privacy.indexOf('C#') !== 0) this._privacy = msg.slice('privacy_reg='.length); return; }
       if (msg.indexOf('sapi_missing=1') === 0) { this._sapiMissing = true; return; }
       if (msg.indexOf('no_zh_recognizer=1') === 0) { this._noZh = true; return; }
       if (msg.indexOf('silence ') === 0) {
