@@ -6582,16 +6582,43 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     available() { return this.hasOffline() || !!SR; },
 
+    /* 把 PowerShell 重定向 stderr 的 CLIXML 序列化文本还原成可读错误，避免用户只看到
+       “#< CLIXML”这种无从下手的提示。 */
+    _clixmlToText(s) {
+      if (!s || String(s).indexOf('<') < 0) return String(s || '');
+      let t = String(s).replace(/^\s*#< CLIXML\s*/, '');
+      const parts = [];
+      const re = /<S S="Error">([\s\S]*?)<\/S>/g;
+      let m;
+      while ((m = re.exec(t)) !== null) parts.push(m[1]);
+      let out = parts.length ? parts.join('') : t;
+      out = out.replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+      out = out.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      return out || String(s);
+    },
+
     async invokePowerShell(script) {
       const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
         + u.encodePowerShell(script);
       const pending = u.tauriInvoke('run_command', { command });
       if (!pending) throw new Error('未检测到桌面运行环境');
-      const result = await pending;
+      let result;
+      try {
+        result = await pending;
+      } catch (e) {
+        // run_command 失败时 Tauri 直接 reject，消息是 stderr（常为 GBK 解码后的 CLIXML）。
+        // 在此还原成可读错误，避免用户只看到 “#< CLIXML” 无从下手。
+        const msg = (e && e.message) ? e.message : String(e);
+        throw new Error(this._clixmlToText(msg));
+      }
       if (typeof result === 'string') return result;
       if (result && typeof result === 'object') {
         const code = result.code == null ? 0 : result.code;
-        if (code !== 0) throw new Error(String(result.stderr || ('PowerShell 执行失败（退出码 ' + code + '）')).trim());
+        if (code !== 0) {
+          const raw = String(result.stderr || '').trim();
+          const detail = raw ? this._clixmlToText(raw) : ('PowerShell 执行失败（退出码 ' + code + '）');
+          throw new Error(detail);
+        }
         return String(result.stdout == null ? (result.output || '') : result.stdout);
       }
       return String(result == null ? '' : result);
@@ -6656,7 +6683,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r19.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r20.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6688,6 +6715,20 @@ try {
   if (${n} -lt $all.Length) { $all[${n}..($all.Length - 1)] -join [string][char]10 }
 } catch {}
 `;
+    },
+
+    /* worker 异常退出后，读取 fc-stt-out.txt 最后 20 行（UTF-8，未被 GBK 破坏），
+       用于在 UI 上显示真实崩点，辅助定位。 */
+    _diagScript() {
+      return `
+$p = Join-Path $env:TEMP 'fc-stt-out.txt'
+if (Test-Path -LiteralPath $p) {
+  try {
+    $all = [System.IO.File]::ReadAllLines($p, [System.Text.Encoding]::UTF8)
+    $n = [Math]::Min(20, $all.Length)
+    if ($n -gt 0) { $all[($all.Length - $n)..($all.Length - 1)] -join [string][char]10 }
+  } catch {}
+}`;
     },
 
     _csharpSource() {
@@ -6859,7 +6900,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r19] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r20] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6887,8 +6928,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r19.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r19.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r20.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r20.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6905,12 +6946,9 @@ try { [System.IO.File]::WriteAllText($script:out, '', $utf8) } catch {}
 if (Test-Path -LiteralPath $script:stop) { try { Remove-Item -LiteralPath $script:stop -Force } catch {} }
 try { [System.IO.File]::WriteAllText($pidf, [string]$PID, [System.Text.Encoding]::ASCII) } catch {}
 
-# 主线程 emit 与定时器线程都要写输出文件，用 Monitor 锁串行化，防止两行写穿插把识别文本弄脏
-$script:writeLock = New-Object Object
 function emit($s) {
   if ($null -eq $s) { return }
-  [System.Threading.Monitor]::Enter($script:writeLock)
-  try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } finally { [System.Threading.Monitor]::Exit($script:writeLock) }
+  try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } catch {}
 }
 
 # ---- probe WinMetadata ----
@@ -6943,7 +6981,7 @@ emit ('DBG:privacy_reg=' + $(if ($null -eq $privVal) { '(not_set)' } else { $pri
 # 若「设置 → 隐私和安全性 → 麦克风 → 允许桌面应用访问麦克风」被关，SAPI 收不到任何声音。
 $micConsent = '(not_set)'
 try {
-  $micKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+  $micKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone'
   $mv = (Get-ItemProperty -LiteralPath $micKey -Name Value -ErrorAction SilentlyContinue).Value
   if ($mv) { $micConsent = $mv }
 } catch {}
@@ -6955,7 +6993,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r19.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r20.cs'
       $src = @'
 ${cs}
 '@
@@ -7020,7 +7058,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r19] ' + $_.Exception.Message)
+    emit ('ERR:[r20] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7091,33 +7129,22 @@ try {
   if (-not $defRec) { $defRec = '(未读取到)' }
   emit ('DBG:default_rec_device=' + $defRec)
 } catch { emit 'DBG:default_rec_device=(读取失败)' }
-$script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(4)
-$script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(10)
+try {
+  $script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(3)
+  $script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(8)
+} catch {
+  emit ('ERR:engine_config ' + $_.Exception.GetType().FullName + ': ' + $_.Exception.Message)
+  if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
+  exit 1
+}
 $silenceTicks = 0
 $audioZeroTicks = 0
-$script:audioZeroCount = 0
-# 独立线程定时器：每 1.5s 读取一次麦克风电平并写入输出，不依赖 Recognize() 返回。
-# 这样即使 Recognize() 在静音/噪声下阻塞，前端也能在 ~2s 内看到 麦克风电平= 值，快速定位
-# 「SAPI 是否收到声音」（0=收不到；>0=有声音但识别不出）。
-$script:audioTimer = New-Object System.Threading.Timer(
-  [System.Threading.TimerCallback]{
-    try {
-      $lvl = 0
-      try { $lvl = [int]$script:eng.AudioLevel } catch {}
-      [System.Threading.Monitor]::Enter($script:writeLock)
-      try {
-        [System.IO.File]::AppendAllText($script:out, ('DBG:audio_level=' + $lvl + [string][char]10), $utf8)
-        if ($lvl -le 0) {
-          $script:audioZeroCount++
-          if ($script:audioZeroCount -ge 3) {
-            [System.IO.File]::AppendAllText($script:out, ('DBG:no_audio_signal=1' + [string][char]10), $utf8)
-            $script:audioZeroCount = 0
-          }
-        } else { $script:audioZeroCount = 0 }
-      } finally { [System.Threading.Monitor]::Exit($script:writeLock) }
-    } catch {}
-  }, $null, 1200, 1500)
+# 立即上报一次麦克风电平：让前端在 ~1s 内就能判断 SAPI 是否收到声音（0=收不到；>0=有声音）。
+# 之后每轮 Recognize() 前后各上报一次；静音时 InitialSilenceTimeout=3s 会让 Recognize 很快返回，
+# 因此诊断值最多滞后约 3s，无需另起线程（线程/定时器在 -EncodedCommand 宿主里不稳）。
+try { emit ('DBG:audio_level=' + [int]$script:eng.AudioLevel) } catch {}
 while (-not (Test-Path -LiteralPath $script:stop)) {
+  try { emit ('DBG:audio_level=' + [int]$script:eng.AudioLevel) } catch {}
   $r = $null
   try { $r = $script:eng.Recognize() } catch {
     emit ('DBG:recognize_err ' + $_.Exception.Message)
@@ -7140,7 +7167,6 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
     }
   }
 }
-try { $script:audioTimer.Dispose() } catch {}
 try { $script:eng.RecognizeAsyncCancel() } catch {}
 Start-Sleep -Milliseconds 150
 try { $script:eng.Dispose() } catch {}
@@ -7267,8 +7293,14 @@ exit 0
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (errMsg) {
-        this.setStatus('离线识别已退出：' + errMsg + '（请在 PakePlus 中允许 run_command）', 'error');
-        u.toast('语音识别已退出：' + errMsg, 'error', 5000);
+        const clean = String(errMsg).replace(/^#< CLIXML\s*/i, '').trim() || '(无详细信息)';
+        this.setStatus('离线识别已退出：' + clean, 'error');
+        u.toast('语音识别已退出：' + clean, 'error', 6000);
+        // worker 诊断日志（fc-stt-out.txt，UTF-8 未被破坏）能给出真实崩点，异步拉取后追加显示
+        this.invokePowerShell(this._diagScript()).then(diag => {
+          const d = String(diag || '').trim();
+          if (d) { this.setStatus('离线识别已退出：' + clean + ' ｜ 诊断：' + d.replace(/\r?\n/g, ' / '), 'error'); }
+        }).catch(() => {});
       } else if (!this.finalText.trim()) {
         this.setStatus('识别已结束，未识别到内容。请确认麦克风可用、环境安静。', '');
       } else {
@@ -7384,10 +7416,16 @@ exit 0
         if (m) this._audioLevel = parseInt(m[1], 10);
         return;
       }
-      // 定时器实时上报的麦克风电平（不依赖 Recognize 返回），优先用于诊断
+      // 定时器/主循环实时上报的麦克风电平，优先用于诊断
       if (msg.indexOf('audio_level=') === 0) {
         const v = parseInt(msg.slice('audio_level='.length), 10);
-        if (!isNaN(v)) this._audioLevel = v;
+        if (!isNaN(v)) {
+          this._audioLevel = v;
+          // 聆听中即时在状态栏显示电平，让用户一眼看出“麦克风有没有收到声音”
+          if (this.listening && !this._hintShown && !this._noAudioWarned) {
+            this.setStatus('正在聆听… · Windows 本地识别（SAPI）· 麦克风电平=' + v + (v <= 0 ? '（0=未收到声音，请对着麦克风说话）' : ''), 'ok');
+          }
+        }
         return;
       }
       // 桌面应用麦克风访问是否被系统隐私设置拒绝（WebView2 能用但 SAPI 收不到声的主因之一）
