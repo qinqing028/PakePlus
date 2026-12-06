@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r23';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r24';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6694,7 +6694,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r23.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r24.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6897,7 +6897,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r23] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r24] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6927,6 +6927,7 @@ public static class FcVosk {
   const string DLL = "libvosk.dll";
   static string _outFile;
   static IntPtr _rec = IntPtr.Zero;
+  static long _lastPartial = 0;
   static volatile bool _stopping = false;
   static readonly object _wlock = new object();
 
@@ -6942,6 +6943,7 @@ public static class FcVosk {
   [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern void vosk_recognizer_free(IntPtr r);
   [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern int vosk_recognizer_accept_waveform(IntPtr r, IntPtr data, int len);
   [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_result(IntPtr r);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_partial_result(IntPtr r);
   [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_final_result(IntPtr r);
 
   delegate void WaveInProc(IntPtr hwi, uint msg, IntPtr inst, IntPtr p1, IntPtr p2);
@@ -6973,6 +6975,7 @@ public static class FcVosk {
   public static string Run(string outFile, string stopFile, string voskDir) {
     _outFile = outFile;
     _stopping = false;
+    _lastPartial = 0;
     string modelDir = FindModel(voskDir);
     if (modelDir == null) { Emit("ERR:[vosk] 未找到模型目录（vosk-model-* 子目录）"); return "fail"; }
     Emit("DBG:vosk_modeldir=" + modelDir);
@@ -7016,7 +7019,8 @@ public static class FcVosk {
       Thread.Sleep(150);
       try {
         string ft = ExtractText(PtrToUtf8(vosk_recognizer_final_result(_rec)));
-        if (!string.IsNullOrEmpty(ft)) Emit(ft);
+        if (!string.IsNullOrEmpty(ft)) Emit("TXT:" + ft);
+        Emit("PART:");
       } catch {}
     } catch (Exception ex) {
       Emit("ERR:[vosk] 运行异常: " + ex.GetType().FullName + ": " + ex.Message);
@@ -7045,7 +7049,15 @@ public static class FcVosk {
         int r = vosk_recognizer_accept_waveform(_rec, h.lpData, (int)h.dwBytesRecorded);
         if (r > 0) {
           string t = ExtractText(PtrToUtf8(vosk_recognizer_result(_rec)));
-          if (!string.IsNullOrEmpty(t)) Emit(t);
+          if (!string.IsNullOrEmpty(t)) Emit("TXT:" + t);
+          Emit("PART:");
+        } else {
+          long now = DateTime.UtcNow.Ticks / 10000L;
+          if (now - _lastPartial > 300) {
+            _lastPartial = now;
+            string pt = ExtractText(PtrToUtf8(vosk_recognizer_partial_result(_rec)));
+            if (!string.IsNullOrEmpty(pt)) Emit("PART:" + pt);
+          }
         }
       }
       waveInAddBuffer(hwi, p1, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
@@ -7128,8 +7140,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r23.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r23.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r24.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r24.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7193,7 +7205,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r23.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r24.cs'
       $src = @'
 ${cs}
 '@
@@ -7258,7 +7270,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r23] ' + $_.Exception.Message)
+    emit ('ERR:[r24] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7285,9 +7297,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r23.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r24.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r23.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r24.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7411,7 +7423,7 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
   }
   if ($r -and $r.Text) {
     emit ('DBG:round=' + $round + ' got=1')
-    emit $r.Text
+    emit ('TXT:' + $r.Text)
   } else {
     emit ('DBG:round=' + $round + ' got=0')
   }
@@ -7447,9 +7459,38 @@ exit 0
     /* 构造一个短小的 PowerShell 引导脚本：把 gzip+base64 的脚本解压后 Invoke-Expression 执行。
        用于把超长 worker 脚本压到 Windows CreateProcess 命令行 32767 字符上限以内（修复错误 206）。
        全程不使用反引号，避免破坏外层 JS 模板字面量。 */
-    _gzipBootstrap(b64z) {
-      return [
-        "$z='" + b64z + "'",
+    /* 把一段 base64 文本分块写入 %TEMP%\<name>。
+       每块 8000 字符：经 -EncodedCommand 的 UTF-16LE base64 膨胀后约 21KB，
+       仍低于 Windows 32767 命令行上限（错误 206 的根因）。 */
+    async _writeTempB64(name, b64) {
+      await this.invokePowerShell("if (Test-Path -LiteralPath (Join-Path $env:TEMP '" + name + "')) { Remove-Item -LiteralPath (Join-Path $env:TEMP '" + name + "') -Force }");
+      const chunk = 8000;
+      for (let i = 0; i < b64.length; i += chunk) {
+        const part = b64.slice(i, i + chunk);
+        await this.invokePowerShell("Add-Content -LiteralPath (Join-Path $env:TEMP '" + name + "') -Value '" + part + "' -Encoding ASCII -NoNewline");
+      }
+    },
+
+    /* 执行超长 PowerShell 脚本：脚本不再走命令行，而是 gzip→base64 分块写入临时文件，
+       命令行只保留一段很短的“读文件→解压→Invoke-Expression”，彻底避开 32767 上限。 */
+    async _runBigPowerShell(script) {
+      let b64z = null;
+      if (typeof CompressionStream !== 'undefined') {
+        try { b64z = await u.gzipBase64(script); } catch (e) { b64z = null; }
+        if (b64z) {
+          try { await this._writeTempB64('fc-stt-boot.txt', b64z); }
+          catch (e) { b64z = null; }
+        }
+      }
+      if (b64z) return this._runFromGzipFile();
+      return this._runViaChunkedFile(script);
+    },
+
+    _runFromGzipFile() {
+      const boot = [
+        "$p = Join-Path $env:TEMP 'fc-stt-boot.txt'",
+        "$z = (Get-Content -LiteralPath $p -Raw).Trim()",
+        "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue",
         "try { Add-Type -AssemblyName System.IO.Compression } catch {}",
         "$b=[Convert]::FromBase64String($z)",
         "$ms=New-Object System.IO.MemoryStream(,$b)",
@@ -7459,42 +7500,23 @@ exit 0
         "try { $sr.Close() } catch {}",
         "try { $ds.Close() } catch {}",
         "try { $ms.Close() } catch {}",
-        // 最外层兜底：Invoke-Expression 抛出的未捕获异常，除 stderr(CLIXML) 外再写一份到输出文件，
-        // 保证前端一定能读到真实原因（类型/消息），然后再 throw 让 run_command 返回非 0。
         "try { Invoke-Expression $s } catch { $e=$_.Exception; $o=Join-Path $env:TEMP 'fc-stt-out.txt'; try { [IO.File]::AppendAllText($o, ('ERR:[boot] ' + $e.GetType().FullName + ': ' + $e.Message + [string][char]10), (New-Object System.Text.UTF8Encoding($false))) } catch {}; throw }"
       ].join('; ');
+      return this.invokePowerShell(boot);
     },
 
-    /* 执行超长 PowerShell 脚本：优先 gzip 压缩单次传递（快，仅 1 次冷启动）；
-       若浏览器无 CompressionStream（旧 WebView2），退化为分块写临时 .ps1 再 -File 执行。 */
-    async _runBigPowerShell(script) {
-      if (typeof CompressionStream !== 'undefined') {
-        try {
-          const b64z = await u.gzipBase64(script);
-          return this.invokePowerShell(this._gzipBootstrap(b64z));
-        } catch (e) {
-          // 压缩失败则走兜底分块路径
-        }
-      }
-      return this._runViaChunkedFile(script);
-    },
-
-    /* 兜底：把脚本转 base64 后分块追加到临时文件，解码为 .ps1 再 -File 执行。
-       每条命令远短于 32767 上限，不依赖浏览器压缩 API。 */
+    /* 兜底：明文 base64 分块写文件，解码为带 UTF-8 BOM 的 .ps1 再 -File 执行。 */
     async _runViaChunkedFile(script) {
       const b64 = u.utf8ToBase64(script);
-      const chunk = 18000;
-      const clear = "if (Test-Path -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt')) { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt') -Force }";
-      await this.invokePowerShell(clear);
-      for (let i = 0; i < b64.length; i += chunk) {
-        const part = b64.slice(i, i + chunk);
-        await this.invokePowerShell("Add-Content -LiteralPath (Join-Path $env:TEMP 'fc-stt-b64.txt') -Value '" + part + "' -Encoding ASCII -NoNewline");
-      }
+      await this._writeTempB64('fc-stt-b64.txt', b64);
       const final = [
         "$p = Join-Path $env:TEMP 'fc-stt-b64.txt'",
-        "$b = [Convert]::FromBase64String((Get-Content -LiteralPath $p -Raw))",
+        "$b = [Convert]::FromBase64String((Get-Content -LiteralPath $p -Raw).Trim())",
         "$ps = Join-Path $env:TEMP 'fc-stt-worker.ps1'",
-        "[IO.File]::WriteAllBytes($ps, $b)",
+        "$o = New-Object byte[] ($b.Length + 3)",
+        "$o[0]=239; $o[1]=187; $o[2]=191",
+        "[Array]::Copy($b,0,$o,3,$b.Length)",
+        "[IO.File]::WriteAllBytes($ps, $o)",
         "& powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ps",
         "Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue",
         "Remove-Item -LiteralPath $ps -Force -ErrorAction SilentlyContinue"
@@ -7504,6 +7526,8 @@ exit 0
 
     async _startOffline() {
       this.listening = true;
+      // 每次“开始转写”先清空上一次的残留文本，避免旧内容（尤其旧版 SAPI 的乱码）混淆新结果
+      this.clear();
       this._idlePolls = 0;
       this._lineOffset = 0;
       this._polling = false;
@@ -7609,9 +7633,23 @@ exit 0
         if (ln.indexOf('ENG:') === 0) { this._onEngine(ln.slice(4)); continue; }
         if (ln.indexOf('ERR:') === 0) { this._onFatal(ln.slice(4)); continue; }
         if (ln.indexOf('DBG:') === 0) { this._onDiag(ln.slice(4)); continue; }
+        if (ln.indexOf('TXT:') === 0) {
+          const t = ln.slice(4).trim();
+          if (t) {
+            this.interimText = '';
+            this.finalText += t;
+            this.segments.push({ text: t, t: this._startTs ? (Date.now() - this._startTs) / 1000 : 0 });
+            got = true;
+          }
+          continue;
+        }
+        if (ln.indexOf('PART:') === 0) {
+          this.interimText = ln.slice(5);
+          got = true;
+          continue;
+        }
         const clean = ln.trim();
         if (!clean) continue;
-        if (this.finalText) this.finalText += '\n';
         this.finalText += clean;
         this.segments.push({ text: clean, t: this._startTs ? (Date.now() - this._startTs) / 1000 : 0 });
         got = true;
@@ -7636,7 +7674,7 @@ exit 0
 
     /* 聆听超过 SILENCE_HINT_MS 仍无文字 → 提示可能的设备/音量问题（只提示一次） */
     _maybeSilenceHint() {
-      if (this._hintShown || !this.listening || this.finalText.trim()) return;
+      if (this._hintShown || !this.listening || this.finalText.trim() || (this.interimText || '').trim()) return;
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
       let hint = '【构建' + BUILD_TAG + '】已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
@@ -7911,7 +7949,7 @@ exit 0
     render() {
       const area = $('stt-text');
       if (area) {
-        const shown = this.finalText + (this.interimText ? (this.finalText ? '\n' : '') + this.interimText : '');
+        const shown = this.finalText + (this.interimText || '');
         if (area.value !== shown) area.value = shown;
         area.scrollTop = area.scrollHeight;
       }
