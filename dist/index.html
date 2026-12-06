@@ -6555,6 +6555,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _devAfterSwitch: '',
     _modernLangs: '',
     _modernRecLang: '',
+    _modernCompile: '',
+    _sapiMissing: false,
+    _noZh: false,
     _audioLevel: null,
     _noAudioWarned: false,
 
@@ -6646,7 +6649,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r14.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r15.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6760,6 +6763,10 @@ try {
         '  public static string Run(string outFile, string stopFile, string deviceName) {',
         '    UTF8Encoding enc = new UTF8Encoding(false);',
         '    try { File.AppendAllText(outFile, "DBG:devices=" + FcAudio.ListCapture() + "\\n", enc); } catch {}',
+        '    try {',
+        '      string pf = Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt");',
+        '      if (File.Exists(pf)) { string old = File.ReadAllText(pf); if (!string.IsNullOrEmpty(old)) FcAudio.RestoreDefault(old); }',
+        '    } catch {}',
         '    string prev = FcAudio.GetDefaultCaptureId();',
         '    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt"), prev ?? "", enc); } catch {}',
         '    if (!string.IsNullOrEmpty(deviceName)) {',
@@ -6768,27 +6775,35 @@ try {
         '      System.Threading.Thread.Sleep(500);',
         '    }',
         '    try {',
-        '      string[] tags = new string[] { "zh-CN", "" };',
+        '      var sup = new StringBuilder();',
+        '      string zh = null;',
+        '      foreach (var l in SpeechRecognizer.SupportedTopicLanguages) {',
+        '        if (sup.Length > 0) sup.Append("|");',
+        '        sup.Append(l.LanguageTag);',
+        '        if (zh == null && l.LanguageTag.StartsWith("zh", StringComparison.OrdinalIgnoreCase)) zh = l.LanguageTag;',
+        '      }',
+        '      try { File.AppendAllText(outFile, "DBG:modern_langs=" + sup.ToString() + "\\n", enc); } catch {}',
+        '      if (zh == null) { try { File.AppendAllText(outFile, "DBG:no_zh_recognizer=1\\n", enc); } catch {} }',
+        '      string[] tags = new string[] { zh, "" };',
         '      for (int i = 0; i < tags.Length; i++) {',
         '        SpeechRecognizer rec = null;',
         '        try {',
-        '          rec = (tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
-        '          try {',
-        '            var sb = new StringBuilder();',
-        '            foreach (var l in SpeechRecognizer.SupportedTopicLanguages) { sb.Append(l.LanguageTag).Append("|"); }',
-        '            File.AppendAllText(outFile, "DBG:modern_langs=" + sb.ToString() + "\\n", enc);',
-        '          } catch (Exception ex) { try { File.AppendAllText(outFile, "DBG:modern_langs=(err) " + ex.Message + "\\n", enc); } catch {} }',
+        '          rec = (tags[i] != null && tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
         '          try { File.AppendAllText(outFile, "DBG:modern_rec_lang=" + (rec.CurrentLanguage != null ? rec.CurrentLanguage.LanguageTag : "(null)") + "\\n", enc); } catch {}',
         '          rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
         '          var ct = rec.CompileConstraintsAsync().AsTask();',
-        '          if (!ct.Wait(8000) || ct.Result.Status != SpeechRecognitionResultStatus.Success) { if (rec != null) rec.Dispose(); continue; }',
+        '          if (!ct.Wait(8000) || ct.Result.Status != SpeechRecognitionResultStatus.Success) {',
+        '            try { File.AppendAllText(outFile, "DBG:modern_compile=" + (ct.IsCompleted ? ct.Result.Status.ToString() : "timeout") + "\\n", enc); } catch {}',
+        '            if (rec != null) rec.Dispose();',
+        '            continue;',
+        '          }',
         '          while (!File.Exists(stopFile)) {',
         '            string txt = null;',
         '            try {',
         '              var t = rec.RecognizeAsync().AsTask();',
         '              if (t.Wait(7000) && t.Result != null) txt = t.Result.Text;',
         '            } catch (Exception ex) {',
-        '              try { File.AppendAllText(outFile, "ERR:[r14] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              try { File.AppendAllText(outFile, "ERR:[r15] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '              continue;',
         '            }',
         '            if (!string.IsNullOrEmpty(txt)) {',
@@ -6798,7 +6813,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r14] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r15] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6826,8 +6841,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r14.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r14.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r15.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r15.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6851,13 +6866,12 @@ function emit($s) {
 
 # ---- probe WinMetadata ----
 $wmDir = Join-Path $env:WINDIR 'System32\\WinMetadata'
-$found = @()
-foreach ($f in @('Windows.Media.winmd','Windows.winmd','Windows.Foundation.winmd','Windows.Globalization.winmd')) {
-  if (Test-Path -LiteralPath (Join-Path $wmDir $f)) { $found += $f }
-}
+$wmAll = @()
+if (Test-Path -LiteralPath $wmDir) { $wmAll = @(Get-ChildItem -LiteralPath $wmDir -Filter '*.winmd' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
+$found = @($wmAll | ForEach-Object { [System.IO.Path]::GetFileName($_) })
 emit ('DBG:winmd=' + $(if ($found.Count -eq 0) { '(none)' } else { $found -join ',' }))
 emit ('DBG:target_device=' + $(if ($targetDev) { $targetDev } else { '(none)' }))
-$useModern = ($found -contains 'Windows.Media.winmd')
+$useModern = ($found -contains 'Windows.Media.winmd') -or ($found -contains 'Windows.winmd')
 if ($useModern -and (Test-Path -LiteralPath $failFlag)) { $useModern = $false; emit 'DBG:modern_skipped(prev_fail)' }
 
 $script:prevDev = ''
@@ -6868,7 +6882,7 @@ if ($useModern) {
     $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r14.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r15.cs'
       $src = @'
 ${cs}
 '@
@@ -6876,7 +6890,9 @@ ${cs}
       $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
       if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }
       if (-not (Test-Path $csc)) { throw 'csc.exe not found' }
-      $refs = @($rtRef, (Join-Path $wmDir 'Windows.winmd'), (Join-Path $wmDir 'Windows.Foundation.winmd'), (Join-Path $wmDir 'Windows.Media.winmd'), (Join-Path $wmDir 'Windows.Globalization.winmd')) | Where-Object { Test-Path $_ }
+      $umbrella = Join-Path $wmDir 'Windows.winmd'
+      if (Test-Path -LiteralPath $umbrella) { $wmRefs = @($umbrella) } else { $wmRefs = $wmAll }
+      $refs = @($rtRef) + $wmRefs
       function Resolve-Ref([string]$name) {
         $cands = @()
         $gac = Join-Path $env:WINDIR ('Microsoft.NET/assembly/GAC_MSIL/' + $name)
@@ -6931,13 +6947,33 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r14] ' + $_.Exception.Message)
+    emit ('ERR:[r15] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
 
 # ---- SAPI5 continuous recognition (sync Recognize loop, no event pump) ----
 emit 'ENG:legacy'
+# 加载 System.Speech（部分精简系统/服务器版未随 .NET 安装该程序集，需按路径兜底加载）
+$sapiOk = $false
+try { Add-Type -AssemblyName System.Speech -ErrorAction Stop; $sapiOk = $true } catch { $sapiOk = $false }
+if (-not $sapiOk) {
+  $cands = @()
+  $gacDir = Join-Path $env:WINDIR 'Microsoft.NET/assembly/GAC_MSIL/System.Speech'
+  if (Test-Path -LiteralPath $gacDir) { $cands += @(Get-ChildItem -LiteralPath $gacDir -Recurse -Filter 'System.Speech.dll' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
+  foreach ($dd in @('Microsoft.NET/Framework64/v4.0.30319','Microsoft.NET/Framework/v4.0.30319')) {
+    $p = Join-Path $env:WINDIR ($dd + '/System.Speech.dll')
+    if (Test-Path -LiteralPath $p) { $cands += $p }
+  }
+  foreach ($p in $cands) { try { Add-Type -Path $p -ErrorAction Stop; $sapiOk = $true; break } catch {} }
+}
+if (-not $sapiOk) {
+  emit 'DBG:sapi_missing=1'
+  emit 'ERR:本机缺少 System.Speech（.NET 语音组件），无法使用离线 SAPI 识别；现代语音引擎也未能启动。请安装 Windows 中文语音识别组件（设置 → 时间和语言 → 语音）后重试。'
+  if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
+  try { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-prevdev.txt') -Force -ErrorAction SilentlyContinue } catch {}
+  exit 1
+}
 # 列出已安装的桌面识别器（确认 zh-CN 引擎存在），结果回显到 UI 便于诊断
 try {
   $recogs = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | ForEach-Object { $_.Culture.Name })
@@ -6947,6 +6983,11 @@ try {
 if (Test-Path -LiteralPath $script:dllPath) {
   try { Add-Type -Path $script:dllPath } catch {}
   try {
+    $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
+    if (Test-Path -LiteralPath $prevf) {
+      $oldPrev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
+      if ($oldPrev) { try { [FcAudio]::RestoreDefault($oldPrev) } catch {} }
+    }
     $script:prevDev = [FcAudio]::GetDefaultCaptureId()
     try { [System.IO.File]::WriteAllText((Join-Path $env:TEMP 'fc-stt-prevdev.txt'), $script:prevDev, $utf8) } catch {}
     if ($targetDev) {
@@ -6963,7 +7004,6 @@ if (Test-Path -LiteralPath $script:dllPath) {
   } catch { emit ('DBG:device_switch_err ' + $_.Exception.Message) }
 }
 try {
-  Add-Type -AssemblyName System.Speech
   $ci = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')
   $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci
   $eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
@@ -7084,6 +7124,9 @@ exit 0
       this._devAfterSwitch = '';
       this._modernLangs = '';
       this._modernRecLang = '';
+      this._modernCompile = '';
+      this._sapiMissing = false;
+      this._noZh = false;
       this._audioLevel = null;
       this._noAudioWarned = false;
       this.clearErr();
@@ -7095,7 +7138,7 @@ exit 0
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
-      this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this.targetDevice || ''))).then(
+      this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()))).then(
         () => { if (this.listening) this._handleWorkerExit(); },
         (err) => { if (this.listening) this._handleWorkerExit((err && err.message) || String(err)); }
       );
@@ -7104,6 +7147,15 @@ exit 0
         this._offlineHinted = true;
         u.toast('为保证纯离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 5000);
       }
+    },
+
+    /* 浏览器枚举出的设备名形如「默认值 - 麦克风 (...)」，并非真实设备名，
+       传给 SetDefaultByName 必然 not_found，因此直接视为“不切换”。 */
+    _cleanTargetDevice() {
+      const t = (this.targetDevice || '').trim();
+      if (!t) return '';
+      if (/^(默认值|默认|default)/i.test(t)) return '';
+      return t;
     },
 
     _handleWorkerExit(errMsg) {
@@ -7172,6 +7224,9 @@ exit 0
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
       let hint = '已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
+      if (this._sapiMissing) hint += ' 本机缺少 System.Speech 语音组件（SAPI 不可用）。';
+      if (this._noZh) hint += ' 系统未安装中文语音识别器。';
+      if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
       if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
       if (this._modernRecLang) hint += ' 当前识别语言=' + this._modernRecLang;
@@ -7206,6 +7261,9 @@ exit 0
       if (msg.indexOf('default_after_switch=') === 0) { this._devAfterSwitch = msg.slice('default_after_switch='.length); return; }
       if (msg.indexOf('modern_langs=') === 0) { this._modernLangs = msg.slice('modern_langs='.length); return; }
       if (msg.indexOf('modern_rec_lang=') === 0) { this._modernRecLang = msg.slice('modern_rec_lang='.length); return; }
+      if (msg.indexOf('modern_compile=') === 0) { this._modernCompile = msg.slice('modern_compile='.length); return; }
+      if (msg.indexOf('sapi_missing=1') === 0) { this._sapiMissing = true; return; }
+      if (msg.indexOf('no_zh_recognizer=1') === 0) { this._noZh = true; return; }
       if (msg.indexOf('silence ') === 0) {
         const m = msg.match(/audio=(-?\d+)/);
         if (m) this._audioLevel = parseInt(m[1], 10);
