@@ -6545,9 +6545,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _workerPromise: null,
     _pollTimer: null,
     _polling: false,
+    _readBusy: false,
     _lineOffset: 0,
     _idlePolls: 0,
     _lastDiag: '',
+    _workerAt: '',
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
@@ -6585,8 +6587,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     /* 把 PowerShell 重定向 stderr 的 CLIXML 序列化文本还原成可读错误，避免用户只看到
        “#< CLIXML”这种无从下手的提示。 */
     _clixmlToText(s) {
-      if (!s || String(s).indexOf('<') < 0) return String(s || '');
-      let t = String(s).replace(/^\s*#< CLIXML\s*/, '');
+      if (!s) return '';
+      const raw = String(s);
+      if (raw.indexOf('<') < 0) return raw;
+      let t = raw.replace(/^\s*#< CLIXML\s*/, '');
       const parts = [];
       const re = /<S S="Error">([\s\S]*?)<\/S>/g;
       let m;
@@ -6594,7 +6598,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       let out = parts.length ? parts.join('') : t;
       out = out.replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
       out = out.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-      return out || String(s);
+      // 只有外壳、没有具体错误文本时返回空，交给调用方兜底（真正的错误会写进 fc-stt-out.txt）
+      if (!out || out === '#< CLIXML') return '';
+      return out;
     },
 
     async invokePowerShell(script) {
@@ -6602,22 +6608,23 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         + u.encodePowerShell(script);
       const pending = u.tauriInvoke('run_command', { command });
       if (!pending) throw new Error('未检测到桌面运行环境');
+      // PakePlus 的 run_command 失败时是直接 reject(字符串)，await 会在这里抛出，
+      // 走不到下面的 object 分支。必须先在这里解 CLIXML，否则用户只会看到 “#< CLIXML”。
       let result;
       try {
         result = await pending;
       } catch (e) {
-        // run_command 失败时 Tauri 直接 reject，消息是 stderr（常为 GBK 解码后的 CLIXML）。
-        // 在此还原成可读错误，避免用户只看到 “#< CLIXML” 无从下手。
-        const msg = (e && e.message) ? e.message : String(e);
-        throw new Error(this._clixmlToText(msg));
+        const raw = (e && e.message != null) ? String(e.message) : String(e);
+        const decoded = this._clixmlToText(raw);
+        throw new Error(decoded || '离线识别启动失败（PowerShell 未返回详细错误，请查看下方诊断信息）');
       }
       if (typeof result === 'string') return result;
       if (result && typeof result === 'object') {
         const code = result.code == null ? 0 : result.code;
         if (code !== 0) {
           const raw = String(result.stderr || '').trim();
-          const detail = raw ? this._clixmlToText(raw) : ('PowerShell 执行失败（退出码 ' + code + '）');
-          throw new Error(detail);
+          const decoded = raw ? this._clixmlToText(raw) : '';
+          throw new Error(decoded || ('PowerShell 执行失败（退出码 ' + code + '）'));
         }
         return String(result.stdout == null ? (result.output || '') : result.stdout);
       }
@@ -6683,7 +6690,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r20.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r21.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6715,20 +6722,6 @@ try {
   if (${n} -lt $all.Length) { $all[${n}..($all.Length - 1)] -join [string][char]10 }
 } catch {}
 `;
-    },
-
-    /* worker 异常退出后，读取 fc-stt-out.txt 最后 20 行（UTF-8，未被 GBK 破坏），
-       用于在 UI 上显示真实崩点，辅助定位。 */
-    _diagScript() {
-      return `
-$p = Join-Path $env:TEMP 'fc-stt-out.txt'
-if (Test-Path -LiteralPath $p) {
-  try {
-    $all = [System.IO.File]::ReadAllLines($p, [System.Text.Encoding]::UTF8)
-    $n = [Math]::Min(20, $all.Length)
-    if ($n -gt 0) { $all[($all.Length - $n)..($all.Length - 1)] -join [string][char]10 }
-  } catch {}
-}`;
     },
 
     _csharpSource() {
@@ -6900,7 +6893,7 @@ if (Test-Path -LiteralPath $p) {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r20] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r21] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6928,8 +6921,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r20.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r20.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r21.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r21.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6993,7 +6986,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r20.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r21.cs'
       $src = @'
 ${cs}
 '@
@@ -7058,7 +7051,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r20] ' + $_.Exception.Message)
+    emit ('ERR:[r21] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7129,17 +7122,16 @@ try {
   if (-not $defRec) { $defRec = '(未读取到)' }
   emit ('DBG:default_rec_device=' + $defRec)
 } catch { emit 'DBG:default_rec_device=(读取失败)' }
+emit 'DBG:sapi_ready=1'
+# 关键：把识别主循环整体包进 try/catch。在 run_command 的非交互宿主里若有异常，
+# 不再让它冒泡成 CLIXML 吞掉真因，而是把 类型/消息/HRESULT/出错位置/调用栈 写进输出文件，
+# 前端解析后直接显示——这是定位“手动能跑、应用里崩”的关键。
 try {
-  $script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(3)
-  $script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(8)
-} catch {
-  emit ('ERR:engine_config ' + $_.Exception.GetType().FullName + ': ' + $_.Exception.Message)
-  if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
-  exit 1
-}
+$script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(3)
+$script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(8)
 $silenceTicks = 0
-$audioZeroTicks = 0
-# 立即上报一次麦克风电平：让前端在 ~1s 内就能判断 SAPI 是否收到声音（0=收不到；>0=有声音）。
+# 上报麦克风电平仅作诊断展示：部分声卡（如 Cirrus Logic CS4208）不向 SAPI 暴露电平，恒为 0，
+# 但不影响识别。绝不能用电平=0 判断“没声音”，应以 Recognize() 是否返回文字为准。
 # 之后每轮 Recognize() 前后各上报一次；静音时 InitialSilenceTimeout=3s 会让 Recognize 很快返回，
 # 因此诊断值最多滞后约 3s，无需另起线程（线程/定时器在 -EncodedCommand 宿主里不稳）。
 try { emit ('DBG:audio_level=' + [int]$script:eng.AudioLevel) } catch {}
@@ -7153,19 +7145,32 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
   }
   if ($r -and $r.Text) {
     $silenceTicks = 0
-    $audioZeroTicks = 0
     emit $r.Text
   } else {
     $silenceTicks++
     $lvl = 0
     try { $lvl = [int]$script:eng.AudioLevel } catch {}
-    if ($lvl -le 0) { $audioZeroTicks++ } else { $audioZeroTicks = 0 }
     emit ('DBG:silence ' + $silenceTicks + ' audio=' + $lvl)
-    if ($audioZeroTicks -ge 3) {
-      emit 'DBG:no_audio_signal=1'
-      $audioZeroTicks = 0
-    }
   }
+}
+} catch {
+  $ex = $_
+  $et = ''
+  $em = ''
+  $eh = 0
+  try { $et = [string]$ex.Exception.GetType().FullName } catch {}
+  try { $em = [string]$ex.Exception.Message } catch {}
+  try { $eh = [int]$ex.Exception.HResult } catch {}
+  $pm = ''
+  try { $pm = [string]$ex.InvocationInfo.PositionMessage } catch {}
+  $pm = $pm.Replace([string][char]13, ' ').Replace([string][char]10, ' ')
+  emit ('DBG:worker_at=' + $pm)
+  $st = ''
+  try { $st = [string]$ex.ScriptStackTrace } catch {}
+  $st = $st.Replace([string][char]13, ' ').Replace([string][char]10, ' ')
+  emit ('DBG:worker_stack=' + $st)
+  # ERR 放最后：前端先收到 worker_at，再收到 ERR，就能把出错位置一并展示
+  emit ('ERR:[worker] ' + $et + ': ' + $em + ' | HRESULT=0x' + ('{0:X8}' -f $eh))
 }
 try { $script:eng.RecognizeAsyncCancel() } catch {}
 Start-Sleep -Milliseconds 150
@@ -7191,7 +7196,9 @@ exit 0
         "try { $sr.Close() } catch {}",
         "try { $ds.Close() } catch {}",
         "try { $ms.Close() } catch {}",
-        "Invoke-Expression $s"
+        // 最外层兜底：Invoke-Expression 抛出的未捕获异常，除 stderr(CLIXML) 外再写一份到输出文件，
+        // 保证前端一定能读到真实原因（类型/消息），然后再 throw 让 run_command 返回非 0。
+        "try { Invoke-Expression $s } catch { $e=$_.Exception; $o=Join-Path $env:TEMP 'fc-stt-out.txt'; try { [IO.File]::AppendAllText($o, ('ERR:[boot] ' + $e.GetType().FullName + ': ' + $e.Message + [string][char]10), (New-Object System.Text.UTF8Encoding($false))) } catch {}; throw }"
       ].join('; ');
     },
 
@@ -7239,6 +7246,7 @@ exit 0
       this._polling = false;
       this._engineActive = null;
       this._lastDiag = '';
+      this._workerAt = '';
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
@@ -7268,8 +7276,18 @@ exit 0
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
       this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()))).then(
-        () => { if (this.listening) this._handleWorkerExit(); },
-        (err) => { if (this.listening) this._handleWorkerExit((err && err.message) || String(err)); }
+        async () => {
+          // worker 正常退出前，把最后几行诊断（含 ERR 真因）读完再收尾
+          await this._flushRead();
+          if (this.listening) this._handleWorkerExit();
+        },
+        async (err) => {
+          const decoded = this._clixmlToText((err && err.message != null) ? String(err.message) : String(err));
+          await this._flushRead();
+          // _flushRead 若读到 worker 写入的 ERR:，_onFatal 已把 listening 置 false 并显示真因，
+          // 此时不再覆盖状态；否则用解码后的错误兜底。
+          if (this.listening) this._handleWorkerExit(decoded || '离线识别进程未能启动');
+        }
       );
       this._pollTimer = setTimeout(() => this._poll(), 300);
       if (!this._offlineHinted) {
@@ -7293,14 +7311,8 @@ exit 0
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (errMsg) {
-        const clean = String(errMsg).replace(/^#< CLIXML\s*/i, '').trim() || '(无详细信息)';
-        this.setStatus('离线识别已退出：' + clean, 'error');
-        u.toast('语音识别已退出：' + clean, 'error', 6000);
-        // worker 诊断日志（fc-stt-out.txt，UTF-8 未被破坏）能给出真实崩点，异步拉取后追加显示
-        this.invokePowerShell(this._diagScript()).then(diag => {
-          const d = String(diag || '').trim();
-          if (d) { this.setStatus('离线识别已退出：' + clean + ' ｜ 诊断：' + d.replace(/\r?\n/g, ' / '), 'error'); }
-        }).catch(() => {});
+        this.setStatus('离线识别已退出：' + errMsg, 'error');
+        u.toast('语音识别已退出：' + errMsg, 'error', 5000);
       } else if (!this.finalText.trim()) {
         this.setStatus('识别已结束，未识别到内容。请确认麦克风可用、环境安静。', '');
       } else {
@@ -7315,8 +7327,11 @@ exit 0
     },
 
     async _readChunk() {
+      if (this._readBusy) return '';
+      this._readBusy = true;
       try { return String((await this.invokePowerShell(this._pollScript(this._lineOffset))) || ''); }
       catch (e) { return ''; }
+      finally { this._readBusy = false; }
     },
 
     _applyChunk(chunk) {
@@ -7366,7 +7381,7 @@ exit 0
       if (this._modernRecErr) hint += ' 识别错误=' + this._modernRecErr;
       if (this._modernGiveup) hint += '（现代引擎连续出错，已降级到 SAPI）';
       if (this._privacy) hint += ' 隐私政策=' + this._privacy + (this._privacy.indexOf('1') < 0 ? '（未接受！需写注册表）' : '');
-      if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
+      if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（部分声卡恒为0，不代表没声音）' : '');
       if (this._micConsent) hint += ' 桌面应用麦克风权限=' + this._micConsent + (/deny/i.test(this._micConsent) ? '（被拒绝！）' : '');
       if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
@@ -7381,6 +7396,8 @@ exit 0
     },
 
     async _flushRead() {
+      // 若正好有轮询在读，等它读完再做最后一次读取，避免“刚好错过最后几行（含 ERR 真因）”
+      for (let i = 0; i < 6 && this._readBusy; i++) await new Promise(r => setTimeout(r, 80));
       try { await this._applyChunk(await this._readChunk()); } catch (e) {}
       if (this.finalText) this.render();
     },
@@ -7398,6 +7415,7 @@ exit 0
       this._lastDiag = msg;
       try { console.log('[stt]', 'DBG:', msg); } catch (e) {}
       if (msg.indexOf('devices=') === 0) { this._devList = msg.slice(8); return; }
+      if (msg.indexOf('worker_at=') === 0) { this._workerAt = msg.slice('worker_at='.length); return; }
       if (msg.indexOf('recognizers=') === 0) { this._recognizers = msg.slice('recognizers='.length); return; }
       if (msg.indexOf('default_after_switch=') === 0) { this._devAfterSwitch = msg.slice('default_after_switch='.length); return; }
       if (msg.indexOf('default_rec_device=') === 0) { this._defaultRecDevice = msg.slice('default_rec_device='.length); return; }
@@ -7422,8 +7440,9 @@ exit 0
         if (!isNaN(v)) {
           this._audioLevel = v;
           // 聆听中即时在状态栏显示电平，让用户一眼看出“麦克风有没有收到声音”
-          if (this.listening && !this._hintShown && !this._noAudioWarned) {
-            this.setStatus('正在聆听… · Windows 本地识别（SAPI）· 麦克风电平=' + v + (v <= 0 ? '（0=未收到声音，请对着麦克风说话）' : ''), 'ok');
+          if (this.listening && !this._hintShown) {
+            const note = v <= 0 ? '（部分声卡不显示电平，不影响识别，请正常说话）' : '';
+            this.setStatus('正在聆听… · Windows 本地识别（SAPI）· 麦克风电平=' + v + note, 'ok');
           }
         }
         return;
@@ -7468,8 +7487,9 @@ exit 0
       this.listening = false;
       this._stopPolling();
       this._engineActive = null;
-      this.setStatus('识别出错：' + msg, 'error');
-      u.toast('语音识别出错：' + msg, 'error', 6000);
+      const full = msg + (this._workerAt ? ('\n出错位置：' + this._workerAt) : '');
+      this.setStatus('识别出错：' + full, 'error');
+      u.toast('语音识别出错：' + msg + (this._workerAt ? ('（' + this._workerAt + '）') : ''), 'error', 8000);
       this.syncBtn();
       this.invokePowerShell(this._stopScript()).catch(() => {});
     },
