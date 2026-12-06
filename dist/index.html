@@ -6553,6 +6553,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _hintShown: false,
     _recognizers: '',
     _devAfterSwitch: '',
+    _defaultRecDevice: '',
     _modernLangs: '',
     _modernRecLang: '',
     _modernCompile: '',
@@ -6649,7 +6650,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r15.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r16.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6689,6 +6690,7 @@ try {
         'using System.IO;',
         'using System.Text;',
         'using System.Runtime.InteropServices;',
+        'using Windows.Foundation;',
         'using Windows.Devices.Enumeration;',
         'using Windows.Media.Devices;',
         'using Windows.Globalization;',
@@ -6717,10 +6719,10 @@ try {
         '',
         '  public static string ListCapture() {',
         '    try {',
-        '      var t = DeviceInformation.FindAllAsync(DeviceClass.AudioCapture).AsTask();',
-        '      if (!t.Wait(6000)) return "(enum_timeout)";',
+        '      var list = FcStt.WaitOp(DeviceInformation.FindAllAsync(DeviceClass.AudioCapture), 6000);',
+        '      if (list == null) return "(enum_timeout)";',
         '      var sb = new StringBuilder();',
-        '      foreach (var d in t.Result) { sb.Append(d.Name).Append("|"); }',
+        '      foreach (var d in list) { sb.Append(d.Name).Append("|"); }',
         '      return sb.ToString();',
         '    } catch (Exception ex) { return "(enum_err) " + ex.Message; }',
         '  }',
@@ -6731,10 +6733,10 @@ try {
         '  public static string SetDefaultByName(string name) {',
         '    if (string.IsNullOrEmpty(name)) return "no_target";',
         '    try {',
-        '      var t = DeviceInformation.FindAllAsync(DeviceClass.AudioCapture).AsTask();',
-        '      if (!t.Wait(6000)) return "enum_timeout";',
+        '      var list = FcStt.WaitOp(DeviceInformation.FindAllAsync(DeviceClass.AudioCapture), 6000);',
+        '      if (list == null) return "enum_timeout";',
         '      string targetId = null;',
-        '      foreach (var d in t.Result) {',
+        '      foreach (var d in list) {',
         '        if (string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)) { targetId = d.Id; break; }',
         '      }',
         '      if (targetId == null) return "not_found";',
@@ -6759,6 +6761,17 @@ try {
         '  static string Unwrap(Exception ex) {',
         '    while ((ex is AggregateException) && ex.InnerException != null) ex = ex.InnerException;',
         '    return ex.GetType().Name + ": " + ex.Message;',
+        '  }',
+        '  /* Wait a WinRT IAsyncOperation without System.Runtime.WindowsRuntime (AsTask needs the',
+        '     umbrella "Windows" winmd, which is absent on many machines). Poll Status instead. */',
+        '  public static T WaitOp<T>(IAsyncOperation<T> op, int ms) where T : class {',
+        '    try {',
+        '      int w = 0;',
+        '      while (op.Status == AsyncStatus.Started && w < ms) { System.Threading.Thread.Sleep(50); w += 50; }',
+        '      if (op.Status == AsyncStatus.Completed) return op.GetResults();',
+        '      try { op.Cancel(); } catch {}',
+        '    } catch {}',
+        '    return null;',
         '  }',
         '  public static string Run(string outFile, string stopFile, string deviceName) {',
         '    UTF8Encoding enc = new UTF8Encoding(false);',
@@ -6791,19 +6804,19 @@ try {
         '          rec = (tags[i] != null && tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
         '          try { File.AppendAllText(outFile, "DBG:modern_rec_lang=" + (rec.CurrentLanguage != null ? rec.CurrentLanguage.LanguageTag : "(null)") + "\\n", enc); } catch {}',
         '          rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
-        '          var ct = rec.CompileConstraintsAsync().AsTask();',
-        '          if (!ct.Wait(8000) || ct.Result.Status != SpeechRecognitionResultStatus.Success) {',
-        '            try { File.AppendAllText(outFile, "DBG:modern_compile=" + (ct.IsCompleted ? ct.Result.Status.ToString() : "timeout") + "\\n", enc); } catch {}',
+        '          var cr = WaitOp(rec.CompileConstraintsAsync(), 8000);',
+        '          if (cr == null || cr.Status != SpeechRecognitionResultStatus.Success) {',
+        '            try { File.AppendAllText(outFile, "DBG:modern_compile=" + (cr == null ? "timeout" : cr.Status.ToString()) + "\\n", enc); } catch {}',
         '            if (rec != null) rec.Dispose();',
         '            continue;',
         '          }',
         '          while (!File.Exists(stopFile)) {',
         '            string txt = null;',
         '            try {',
-        '              var t = rec.RecognizeAsync().AsTask();',
-        '              if (t.Wait(7000) && t.Result != null) txt = t.Result.Text;',
+        '              var rr = WaitOp(rec.RecognizeAsync(), 7000);',
+        '              if (rr != null) txt = rr.Text;',
         '            } catch (Exception ex) {',
-        '              try { File.AppendAllText(outFile, "ERR:[r15] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              try { File.AppendAllText(outFile, "ERR:[r16] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '              continue;',
         '            }',
         '            if (!string.IsNullOrEmpty(txt)) {',
@@ -6813,7 +6826,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r15] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r16] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6841,8 +6854,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r15.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r15.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r16.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r16.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6878,11 +6891,9 @@ $script:prevDev = ''
 
 if ($useModern) {
   try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $rtRef = [System.WindowsRuntimeSystemExtensions].Assembly.Location
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r15.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r16.cs'
       $src = @'
 ${cs}
 '@
@@ -6892,7 +6903,7 @@ ${cs}
       if (-not (Test-Path $csc)) { throw 'csc.exe not found' }
       $umbrella = Join-Path $wmDir 'Windows.winmd'
       if (Test-Path -LiteralPath $umbrella) { $wmRefs = @($umbrella) } else { $wmRefs = $wmAll }
-      $refs = @($rtRef) + $wmRefs
+      $refs = $wmRefs
       function Resolve-Ref([string]$name) {
         $cands = @()
         $gac = Join-Path $env:WINDIR ('Microsoft.NET/assembly/GAC_MSIL/' + $name)
@@ -6947,7 +6958,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r15] ' + $_.Exception.Message)
+    emit ('ERR:[r16] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7122,6 +7133,7 @@ exit 0
       this._hintShown = false;
       this._recognizers = '';
       this._devAfterSwitch = '';
+      this._defaultRecDevice = '';
       this._modernLangs = '';
       this._modernRecLang = '';
       this._modernCompile = '';
@@ -7228,6 +7240,7 @@ exit 0
       if (this._noZh) hint += ' 系统未安装中文语音识别器。';
       if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
       if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
+      if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
       if (this._modernRecLang) hint += ' 当前识别语言=' + this._modernRecLang;
       if (this._recognizers) hint += ' 已装桌面识别器=' + this._recognizers;
@@ -7259,6 +7272,7 @@ exit 0
       if (msg.indexOf('devices=') === 0) { this._devList = msg.slice(8); return; }
       if (msg.indexOf('recognizers=') === 0) { this._recognizers = msg.slice('recognizers='.length); return; }
       if (msg.indexOf('default_after_switch=') === 0) { this._devAfterSwitch = msg.slice('default_after_switch='.length); return; }
+      if (msg.indexOf('default_rec_device=') === 0) { this._defaultRecDevice = msg.slice('default_rec_device='.length); return; }
       if (msg.indexOf('modern_langs=') === 0) { this._modernLangs = msg.slice('modern_langs='.length); return; }
       if (msg.indexOf('modern_rec_lang=') === 0) { this._modernRecLang = msg.slice('modern_rec_lang='.length); return; }
       if (msg.indexOf('modern_compile=') === 0) { this._modernCompile = msg.slice('modern_compile='.length); return; }
