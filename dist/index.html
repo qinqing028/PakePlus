@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r29';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r31';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6713,7 +6713,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r29.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r31.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6918,7 +6918,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r29] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r31] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -7416,8 +7416,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r29.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r29.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r31.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r31.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7483,7 +7483,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r29.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r31.cs'
       $src = @'
 ${cs}
 '@
@@ -7548,7 +7548,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r29] ' + $_.Exception.Message)
+    emit ('ERR:[r31] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7575,9 +7575,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($recordOnly -or $voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r29.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r31.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r29.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r31.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7987,7 +7987,7 @@ exit 0
         "$exe=''; $model=''",
         "foreach ($d in $dirs) { if (-not $d) { continue }",
         "  if (-not $exe) { foreach ($n in @('whisper-cli.exe','main.exe')) { $p=Join-Path $d $n; if (Test-Path -LiteralPath $p) { $exe=$p; break } } }",
-        "  if (-not $model) { try { $ms=@(Get-ChildItem -LiteralPath $d -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue); if ($ms.Count -gt 0) { $model=$ms[0].FullName } } catch {} }",
+        "  if (-not $model) { try { $ms=@(Get-ChildItem -LiteralPath $d -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\\.en\\.' }); if ($ms.Count -eq 0) { $ms=@(Get-ChildItem -LiteralPath $d -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue) }; if ($ms.Count -gt 0) { $model=$ms[0].FullName } } catch {} }",
         "}",
         "if (-not $exe -and $env:FC_STT_WHISPER_EXE) { $exe=$env:FC_STT_WHISPER_EXE }",
         "if (-not $model -and $env:FC_STT_WHISPER_MODEL) { $model=$env:FC_STT_WHISPER_MODEL }",
@@ -8014,12 +8014,18 @@ exit 0
         "$model = " + q(this._whisperModel),
         "$outBase = Join-Path $env:TEMP 'fc-stt-whisper-out'",
         "$res = Join-Path $env:TEMP 'fc-stt-whisper.txt'",
+        "$log = Join-Path $env:TEMP 'fc-stt-whisper-log.txt'",
         "Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue",
+        "Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue",
         "Remove-Item -LiteralPath ($outBase + '.txt') -Force -ErrorAction SilentlyContinue",
-        // 进程被结束时 WAV 头可能没回填，先按实际长度修正，保证 whisper 能读
-        "try { $fs = [IO.File]::Open($wav, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite); $len = $fs.Length; $bw = New-Object IO.BinaryWriter($fs); $fs.Position = 4; $bw.Write([int]($len - 8)); $fs.Position = 40; $bw.Write([int]($len - 44)); $bw.Flush(); $fs.Close() } catch {}",
-        "if ((Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $model) -and (Test-Path -LiteralPath $wav)) { & $exe -m $model -f $wav -l zh -otxt -of $outBase -nt 2>&1 | Out-Null }",
-        "if (Test-Path -LiteralPath ($outBase + '.txt')) { [IO.File]::Copy(($outBase + '.txt'), $res, $true) }",
+        // 进程被结束时 WAV 头可能还是全零占位，这里整段重写标准 44 字节头，保证 whisper 能读
+        "try { $len = (Get-Item -LiteralPath $wav).Length; if ($len -ge 44) { $dl = [int]($len - 44); $h = New-Object byte[] 44; $h[0]=0x52;$h[1]=0x49;$h[2]=0x46;$h[3]=0x46; [Array]::Copy([BitConverter]::GetBytes([int](36+$dl)),0,$h,4,4); $h[8]=0x57;$h[9]=0x41;$h[10]=0x56;$h[11]=0x45; $h[12]=0x66;$h[13]=0x6d;$h[14]=0x74;$h[15]=0x20; [Array]::Copy([BitConverter]::GetBytes([int]16),0,$h,16,4); $h[20]=1;$h[22]=1; [Array]::Copy([BitConverter]::GetBytes([int]16000),0,$h,24,4); [Array]::Copy([BitConverter]::GetBytes([int]32000),0,$h,28,4); $h[32]=2;$h[34]=16; $h[36]=0x64;$h[37]=0x61;$h[38]=0x74;$h[39]=0x61; [Array]::Copy([BitConverter]::GetBytes([int]$dl),0,$h,40,4); $fs=[IO.File]::Open($wav,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite); $fs.Position=0; $fs.Write($h,0,44); $fs.Flush(); $fs.Close() } } catch {}",
+        "$ec = -99",
+        "$err = ''",
+        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 whisper 可执行文件: ' + $exe } elseif (-not (Test-Path -LiteralPath $model)) { $err = '未找到模型: ' + $model } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { & $exe -m $model -f $wav -l zh -otxt -of $outBase -nt *> $log; $ec = $LASTEXITCODE } catch { $err = $_.Exception.Message; $ec = -98 } }",
+        "$txt = ''",
+        "if (Test-Path -LiteralPath ($outBase + '.txt')) { try { $txt = [IO.File]::ReadAllText(($outBase + '.txt'), [Text.Encoding]::UTF8) } catch {} }",
+        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; try { if (Test-Path -LiteralPath $log) { $L=[IO.File]::ReadAllText($log, [Text.Encoding]::UTF8); if ($L.Length -gt 800) { $L=$L.Substring($L.Length-800) }; $tail=$L } } catch {}; $m = 'ERR: whisper 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
       ].join('; ');
     },
@@ -8045,13 +8051,15 @@ exit 0
         await this.invokePowerShell(this._whisperRunScript(wav));
         const txt = await this._readWhisperResult();
         if (token !== this._runToken) return;
-        if (txt) {
+        if (txt && txt.indexOf('ERR:') === 0) {
+          this.setStatus('Whisper 转写失败：' + txt, 'error');
+        } else if (txt) {
           this.finalText = txt;
           this.interimText = '';
           this.render();
           this.setStatus('Whisper 精转写完成（带标点）。', '');
         } else {
-          this.setStatus('Whisper 未返回文字，已保留实时结果。', '');
+          this.setStatus('Whisper 未返回文字（且无日志）。', 'error');
         }
       } catch (e) {
         if (token === this._runToken) this.setStatus('Whisper 精转写失败：' + (e && e.message ? e.message : e), 'error');
@@ -8066,6 +8074,15 @@ exit 0
       this.listening = false;
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
+      if (this._whisperOnly) {
+        const wav = this._voskWav;
+        if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在用 Whisper 转写已录部分…', '');
+        else this.setStatus('录音已结束，正在用 Whisper 转写…', '');
+        this.syncBtn();
+        this.render();
+        if (wav) this._refineWithWhisper(wav);
+        return;
+      }
       if (errMsg) {
         this.setStatus('离线识别已退出：' + errMsg, 'error');
         u.toast('语音识别已退出：' + errMsg, 'error', 5000);
