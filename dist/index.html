@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r24';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r26';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6554,6 +6554,12 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _rounds: '',
     _voskDir: '',
     _voskFailed: '',
+    _voskHb: '',
+    _voskWav: '',
+    _streamMode: false,
+    _feedAc: null,
+    _feedSp: null,
+    _feedSrc: null,
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
@@ -6620,7 +6626,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       } catch (e) {
         const raw = (e && e.message != null) ? String(e.message) : String(e);
         const decoded = this._clixmlToText(raw);
-        throw new Error(decoded || '离线识别启动失败（PowerShell 未返回详细错误，请查看下方诊断信息）');
+        const diag = [
+          this._voskDir ? ('Vosk目录=' + this._voskDir) : '',
+          this._voskHb ? ('Vosk采集[' + this._voskHb + ']') : '',
+          this._voskWav ? ('录音=' + this._voskWav) : '',
+          this._voskFailed ? ('Vosk失败=' + this._voskFailed) : ''
+        ].filter(Boolean).join('；');
+        throw new Error((decoded || '离线识别进程已退出（PowerShell 未返回详细错误）') + (diag ? ' | ' + diag : ''));
       }
       if (typeof result === 'string') return result;
       if (result && typeof result === 'object') {
@@ -6694,7 +6706,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r24.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r26.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6897,7 +6909,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r24] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r26] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6922,6 +6934,8 @@ using System.Text;
 using System.Threading;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Net;
+using System.Net.Sockets;
 
 public static class FcVosk {
   const string DLL = "libvosk.dll";
@@ -6930,6 +6944,12 @@ public static class FcVosk {
   static long _lastPartial = 0;
   static volatile bool _stopping = false;
   static readonly object _wlock = new object();
+  static long _audioBytes = 0;
+  static long _audioCbs = 0;
+  static int _maxRet = 0;
+  static FileStream _wav = null;
+  static string _wavPath = "";
+  static readonly object _wavLock = new object();
 
   [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool SetDllDirectory(string lpPathName);
@@ -6976,6 +6996,7 @@ public static class FcVosk {
     _outFile = outFile;
     _stopping = false;
     _lastPartial = 0;
+    _audioBytes = 0; _audioCbs = 0; _maxRet = 0;
     string modelDir = FindModel(voskDir);
     if (modelDir == null) { Emit("ERR:[vosk] 未找到模型目录（vosk-model-* 子目录）"); return "fail"; }
     Emit("DBG:vosk_modeldir=" + modelDir);
@@ -6984,8 +7005,10 @@ public static class FcVosk {
     try { model = vosk_model_new(modelDir); }
     catch (Exception ex) { Emit("ERR:[vosk] 模型加载异常: " + ex.Message); return "fail"; }
     if (model == IntPtr.Zero) { Emit("ERR:[vosk] vosk_model_new 返回空，模型文件可能不完整"); return "fail"; }
+    Emit("DBG:vosk_model_ok=1");
     _rec = vosk_recognizer_new(model, 16000.0f);
     if (_rec == IntPtr.Zero) { Emit("ERR:[vosk] recognizer 创建失败"); try { vosk_model_free(model); } catch {} return "fail"; }
+    Emit("DBG:vosk_rec_ok=1");
     IntPtr hwi = IntPtr.Zero;
     List<IntPtr> hdrs = new List<IntPtr>();
     List<IntPtr> datas = new List<IntPtr>();
@@ -6994,8 +7017,16 @@ public static class FcVosk {
       WAVEFORMATEX fmt = new WAVEFORMATEX();
       fmt.wFormatTag = 1; fmt.nChannels = 1; fmt.nSamplesPerSec = 16000; fmt.wBitsPerSample = 16;
       fmt.nBlockAlign = 2; fmt.nAvgBytesPerSec = 32000; fmt.cbSize = 0;
+      // 把采集到的原始 PCM 存成 WAV，供用户回放确认“麦克风到底有没有采到声音”
+      try {
+        _wavPath = Path.Combine(Path.GetTempPath(), "fc-stt-capture.wav");
+        _wav = new FileStream(_wavPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        _wav.Write(new byte[44], 0, 44);
+        Emit("DBG:vosk_wav=" + _wavPath);
+      } catch { _wav = null; }
       _cb = new WaveInProc(OnWave);
       int rc = waveInOpen(out hwi, WAVE_MAPPER, ref fmt, _cb, IntPtr.Zero, CALLBACK_FUNCTION);
+      Emit("DBG:vosk_wave_rc=" + rc);
       if (rc != 0) { Emit("ERR:[vosk] waveInOpen 失败 rc=" + rc + "（麦克风被占用或隐私未允许）"); return "fail"; }
       int bufSize = 6400;
       for (int i = 0; i < 6; i++) {
@@ -7012,6 +7043,15 @@ public static class FcVosk {
       }
       int st = waveInStart(hwi);
       Emit("DBG:vosk_started rc=" + st);
+      // 后台心跳：每 2 秒上报累计采集字节/回调次数/识别返回最大值，用于区分“没采到音频”还是“识别不出”
+      Thread hb = new Thread(delegate() {
+        while (!_stopping) {
+          Thread.Sleep(2000);
+          if (_stopping) break;
+          try { Emit("DBG:vosk_hb bytes=" + _audioBytes + " cb=" + _audioCbs + " ret=" + _maxRet); } catch {}
+        }
+      });
+      hb.IsBackground = true; hb.Start();
       while (!File.Exists(stopFile)) { Thread.Sleep(200); }
       _stopping = true;
       try { waveInStop(hwi); } catch {}
@@ -7026,6 +7066,9 @@ public static class FcVosk {
       Emit("ERR:[vosk] 运行异常: " + ex.GetType().FullName + ": " + ex.Message);
       return "fail";
     } finally {
+      _stopping = true;
+      try { PatchWav(); } catch {}
+      try { if (_wav != null) { _wav.Flush(); _wav.Close(); _wav = null; } } catch {}
       if (hwi != IntPtr.Zero) {
         for (int i = 0; i < hdrs.Count; i++) {
           try { waveInUnprepareHeader(hwi, hdrs[i], (uint)hsize); } catch {}
@@ -7040,13 +7083,181 @@ public static class FcVosk {
     return "ok";
   }
 
+  public static string RunHttp(string outFile, string stopFile, string voskDir, int basePort) {
+    _outFile = outFile;
+    _stopping = false;
+    _lastPartial = 0;
+    _audioBytes = 0; _audioCbs = 0; _maxRet = 0;
+    string modelDir = FindModel(voskDir);
+    if (modelDir == null) { Emit("ERR:[vosk] 未找到模型目录"); return "fail"; }
+    Emit("DBG:vosk_modeldir=" + modelDir);
+    IntPtr model = IntPtr.Zero;
+    try { vosk_set_log_level(-1); } catch {}
+    try { model = vosk_model_new(modelDir); }
+    catch (Exception ex) { Emit("ERR:[vosk] 模型加载异常: " + ex.Message); return "fail"; }
+    if (model == IntPtr.Zero) { Emit("ERR:[vosk] vosk_model_new 返回空"); return "fail"; }
+    _rec = vosk_recognizer_new(model, 16000.0f);
+    if (_rec == IntPtr.Zero) { Emit("ERR:[vosk] recognizer 创建失败"); try { vosk_model_free(model); } catch {} return "fail"; }
+    Emit("DBG:vosk_model_ok=1"); Emit("DBG:vosk_rec_ok=1");
+    TcpListener l = null;
+    int port = 0;
+    for (int i = 0; i < 6; i++) {
+      int p = basePort + i;
+      try { TcpListener t = new TcpListener(IPAddress.Loopback, p); t.Start(); l = t; port = p; break; }
+      catch { l = null; }
+    }
+    if (l == null) {
+      Emit("ERR:[vosk] 本机端口监听失败（" + basePort + "-" + (basePort + 5) + " 均被占用）");
+      try { vosk_recognizer_free(_rec); } catch {} _rec = IntPtr.Zero;
+      try { vosk_model_free(model); } catch {}
+      return "fail";
+    }
+    Emit("DBG:vosk_port=" + port);
+    try {
+      _wavPath = Path.Combine(Path.GetTempPath(), "fc-stt-capture.wav");
+      _wav = new FileStream(_wavPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+      _wav.Write(new byte[44], 0, 44);
+      Emit("DBG:vosk_wav=" + _wavPath);
+    } catch { _wav = null; }
+    Thread hb = new Thread(delegate() {
+      while (!_stopping) {
+        Thread.Sleep(2000);
+        if (_stopping) break;
+        try { Emit("DBG:vosk_hb bytes=" + _audioBytes + " cb=" + _audioCbs + " ret=" + _maxRet); } catch {}
+      }
+    });
+    hb.IsBackground = true; hb.Start();
+    try {
+      while (!File.Exists(stopFile)) {
+        if (!l.Pending()) { Thread.Sleep(20); continue; }
+        TcpClient c;
+        try { c = l.AcceptTcpClient(); } catch { continue; }
+        HandleHttp(c);
+      }
+    } catch (Exception ex) {
+      Emit("ERR:[vosk] http运行异常: " + ex.Message);
+    } finally {
+      _stopping = true;
+      try { l.Stop(); } catch {}
+      try {
+        string ft = ExtractText(PtrToUtf8(vosk_recognizer_final_result(_rec)));
+        if (!string.IsNullOrEmpty(ft)) Emit("TXT:" + ft);
+        Emit("PART:");
+      } catch {}
+      try { PatchWav(); } catch {}
+      try { if (_wav != null) { _wav.Flush(); _wav.Close(); _wav = null; } } catch {}
+      if (_rec != IntPtr.Zero) { try { vosk_recognizer_free(_rec); } catch {} _rec = IntPtr.Zero; }
+      if (model != IntPtr.Zero) { try { vosk_model_free(model); } catch {} }
+    }
+    return "ok";
+  }
+
+  static int FindHeaderEnd(byte[] b, int len) {
+    for (int i = 3; i < len; i++) {
+      if (b[i] == 10 && b[i-1] == 13 && b[i-2] == 10 && b[i-3] == 13) return i - 3;
+    }
+    return -1;
+  }
+
+  static void Respond(NetworkStream ns, int code) {
+    try {
+      string CRLF = ((char)13).ToString() + ((char)10).ToString();
+      string status = code == 204 ? "204 No Content" : (code == 400 ? "400 Bad Request" : "200 OK");
+      string resp = "HTTP/1.1 " + status + CRLF
+        + "Access-Control-Allow-Origin: *" + CRLF
+        + "Access-Control-Allow-Methods: POST, GET, OPTIONS" + CRLF
+        + "Access-Control-Allow-Headers: *" + CRLF
+        + "Access-Control-Allow-Private-Network: true" + CRLF
+        + "Connection: close" + CRLF
+        + "Content-Length: 0" + CRLF + CRLF;
+      byte[] rb = Encoding.ASCII.GetBytes(resp);
+      ns.Write(rb, 0, rb.Length);
+      ns.Flush();
+    } catch {}
+  }
+
+  static void HandleHttp(TcpClient client) {
+    NetworkStream ns = null;
+    try {
+      client.ReceiveTimeout = 5000;
+      ns = client.GetStream();
+      byte[] buf = new byte[65536];
+      int total = 0;
+      int he = -1;
+      while (he < 0 && total < buf.Length) {
+        int n = ns.Read(buf, total, buf.Length - total);
+        if (n <= 0) break;
+        total += n;
+        he = FindHeaderEnd(buf, total);
+      }
+      if (he < 0) { Respond(ns, 400); return; }
+      string head = Encoding.ASCII.GetString(buf, 0, he).ToLower();
+      int clen = 0;
+      int ci = head.IndexOf("content-length:");
+      if (ci >= 0) {
+        int le = head.IndexOf((char)13, ci);
+        string num = le < 0 ? head.Substring(ci + 15) : head.Substring(ci + 15, le - (ci + 15));
+        int.TryParse(num.Trim(), out clen);
+      }
+      if (clen <= 0 || clen > 4000000) { Respond(ns, 204); return; }
+      int bodyStart = he + 4;
+      int already = total - bodyStart;
+      if (already < 0) already = 0;
+      byte[] body = new byte[clen];
+      int copied = already < clen ? already : clen;
+      if (copied > 0) Array.Copy(buf, bodyStart, body, 0, copied);
+      int got = copied;
+      while (got < clen) {
+        int n = ns.Read(body, got, clen - got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got > 0 && _rec != IntPtr.Zero && !_stopping) {
+        _audioBytes += got; _audioCbs++;
+        if (_wav != null) { try { lock (_wavLock) { _wav.Write(body, 0, got); } } catch {} }
+        GCHandle gh = GCHandle.Alloc(body, GCHandleType.Pinned);
+        int r;
+        try { r = vosk_recognizer_accept_waveform(_rec, gh.AddrOfPinnedObject(), got); }
+        finally { gh.Free(); }
+        if (r > _maxRet) _maxRet = r;
+        if (r > 0) {
+          string t = ExtractText(PtrToUtf8(vosk_recognizer_result(_rec)));
+          if (!string.IsNullOrEmpty(t)) Emit("TXT:" + t);
+          Emit("PART:");
+        } else {
+          long now = DateTime.UtcNow.Ticks / 10000L;
+          if (now - _lastPartial > 300) {
+            _lastPartial = now;
+            string pt = ExtractText(PtrToUtf8(vosk_recognizer_partial_result(_rec)));
+            if (!string.IsNullOrEmpty(pt)) Emit("PART:" + pt);
+          }
+        }
+      }
+      Respond(ns, 204);
+    } catch { }
+    finally {
+      try { if (ns != null) ns.Close(); } catch {}
+      try { client.Close(); } catch {}
+    }
+  }
+
   static void OnWave(IntPtr hwi, uint msg, IntPtr inst, IntPtr p1, IntPtr p2) {
     try {
       if (msg != WIM_DATA) return;
       if (_stopping) return;
       WAVEHDR h = (WAVEHDR)Marshal.PtrToStructure(p1, typeof(WAVEHDR));
       if (h.dwBytesRecorded > 0 && _rec != IntPtr.Zero) {
-        int r = vosk_recognizer_accept_waveform(_rec, h.lpData, (int)h.dwBytesRecorded);
+        int n = (int)h.dwBytesRecorded;
+        _audioBytes += n; _audioCbs++;
+        if (_wav != null) {
+          try {
+            byte[] tmp = new byte[n];
+            Marshal.Copy(h.lpData, tmp, 0, n);
+            lock (_wavLock) { _wav.Write(tmp, 0, n); }
+          } catch {}
+        }
+        int r = vosk_recognizer_accept_waveform(_rec, h.lpData, n);
+        if (r > _maxRet) _maxRet = r;
         if (r > 0) {
           string t = ExtractText(PtrToUtf8(vosk_recognizer_result(_rec)));
           if (!string.IsNullOrEmpty(t)) Emit("TXT:" + t);
@@ -7062,6 +7273,35 @@ public static class FcVosk {
       }
       waveInAddBuffer(hwi, p1, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
     } catch {}
+  }
+
+  static void PatchWav() {
+    if (_wav == null) return;
+    lock (_wavLock) {
+      long dataLen = _wav.Length - 44;
+      if (dataLen < 0) dataLen = 0;
+      byte[] h = new byte[44];
+      h[0]=(byte)82; h[1]=(byte)73; h[2]=(byte)70; h[3]=(byte)70;
+      WriteInt(h,4,(int)(36+dataLen));
+      h[8]=(byte)87; h[9]=(byte)65; h[10]=(byte)86; h[11]=(byte)69;
+      h[12]=(byte)102; h[13]=(byte)109; h[14]=(byte)116; h[15]=(byte)32;
+      WriteInt(h,16,16);
+      h[20]=1; h[21]=0; h[22]=1; h[23]=0;
+      WriteInt(h,24,16000);
+      WriteInt(h,28,32000);
+      h[32]=2; h[33]=0; h[34]=16; h[35]=0;
+      h[36]=(byte)100; h[37]=(byte)97; h[38]=(byte)116; h[39]=(byte)97;
+      WriteInt(h,40,(int)dataLen);
+      long pos = _wav.Position;
+      _wav.Seek(0, SeekOrigin.Begin);
+      _wav.Write(h, 0, 44);
+      _wav.Seek(pos, SeekOrigin.Begin);
+      _wav.Flush();
+    }
+  }
+
+  static void WriteInt(byte[] b, int off, int v) {
+    b[off]=(byte)(v & 0xff); b[off+1]=(byte)((v>>8)&0xff); b[off+2]=(byte)((v>>16)&0xff); b[off+3]=(byte)((v>>24)&0xff);
   }
 
   static string FindModel(string dir) {
@@ -7131,17 +7371,18 @@ public static class FcVosk {
        - 先尝试现代引擎（找到 Windows.Media.winmd 才尝试），失败自动降级 SAPI
        - SAPI 用同步 Recognize() 循环（不依赖事件泵），并输出 DBG 诊断行
        行协议：ENG:<engine> / ERR:<msg>（致命）/ DBG:<msg>（诊断，不进文本）/ 正常句子 */
-    _workerScript(devB64) {
+    _workerScript(devB64, streamPort) {
       const cs = this._csharpSource();
       const vcs = this._voskCsharpSource();
+      const sp = (streamPort ? String(streamPort) : '0');
       const d = devB64 || '';
       return `
 $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r24.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r24.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r26.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r26.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7205,7 +7446,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r24.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r26.cs'
       $src = @'
 ${cs}
 '@
@@ -7270,7 +7511,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r24] ' + $_.Exception.Message)
+    emit ('ERR:[r26] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7297,9 +7538,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r24.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r26.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r24.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r26.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7324,8 +7565,13 @@ ${vcs}
     }
     Add-Type -Path $vDll
     [FcVosk]::SetDllDir($voskDir)
-    emit 'ENG:vosk'
-    $vr = [FcVosk]::Run($script:out, $script:stop, $voskDir)
+    if (${sp} -gt 0) {
+      emit 'ENG:vosk'
+      $vr = [FcVosk]::RunHttp($script:out, $script:stop, $voskDir, ${sp})
+    } else {
+      emit 'ENG:vosk'
+      $vr = [FcVosk]::Run($script:out, $script:stop, $voskDir)
+    }
     if ($vr -eq 'ok') { exit 0 }
     emit ('DBG:vosk_failed=' + $vr)
   } catch {
@@ -7524,6 +7770,57 @@ exit 0
       return this.invokePowerShell(final);
     },
 
+    /* 取当前录像使用的原始麦克风 MediaStream（同一路音频，多消费者不会重复占用麦克风）。 */
+    _getRecorderStream() {
+      try {
+        const r = (window.FC && FC.recorder && FC.recorder.rec) || null;
+        if (r && r.micStream && r.micStream.getAudioTracks && r.micStream.getAudioTracks().length) return r.micStream;
+      } catch (e) {}
+      return null;
+    },
+
+    /* 实时转写：用 16kHz AudioContext 从录像流取 PCM，经本机 127.0.0.1 端口 POST 给 Vosk 进程。
+       这样麦克风只被浏览器打开一次，PowerShell 不再单独开麦，彻底消除抢占。 */
+    _startStreamFeed(port) {
+      if (this._feedAc) return;
+      const stream = this._getRecorderStream();
+      if (!stream) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try {
+        this._feedAc = new AC({ sampleRate: 16000 });
+        const src = this._feedAc.createMediaStreamSource(stream);
+        const sp = this._feedAc.createScriptProcessor(4096, 1, 1);
+        const url = 'http://127.0.0.1:' + port + '/pcm';
+        sp.onaudioprocess = (e) => {
+          try {
+            const f = e.inputBuffer.getChannelData(0);
+            const i16 = new Int16Array(f.length);
+            for (let i = 0; i < f.length; i++) {
+              let s = f[i]; if (s > 1) s = 1; else if (s < -1) s = -1;
+              i16[i] = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
+            }
+            fetch(url, { method: 'POST', mode: 'no-cors', body: i16.buffer });
+          } catch (err) {}
+        };
+        const mute = this._feedAc.createGain();
+        mute.gain.value = 0;
+        src.connect(sp); sp.connect(mute); mute.connect(this._feedAc.destination);
+        this._feedSp = sp; this._feedSrc = src;
+        if (this._feedAc.state !== 'running') { try { this._feedAc.resume(); } catch (e) {} }
+        this._streamPort = port;
+      } catch (e) {
+        try { u.toast('实时转写音频通道启动失败：' + (e && e.message || e), 'error', 4000); } catch (_) {}
+      }
+    },
+
+    _stopStreamFeed() {
+      try { if (this._feedSp) { this._feedSp.onaudioprocess = null; this._feedSp.disconnect(); } } catch (e) {}
+      try { if (this._feedSrc) this._feedSrc.disconnect(); } catch (e) {}
+      try { if (this._feedAc) this._feedAc.close(); } catch (e) {}
+      this._feedAc = null; this._feedSp = null; this._feedSrc = null;
+    },
+
     async _startOffline() {
       this.listening = true;
       // 每次“开始转写”先清空上一次的残留文本，避免旧内容（尤其旧版 SAPI 的乱码）混淆新结果
@@ -7537,6 +7834,10 @@ exit 0
       this._rounds = '';
       this._voskDir = '';
       this._voskFailed = '';
+      this._voskHb = '';
+      this._voskWav = '';
+      this._streamMode = false;
+      this._stopStreamFeed();
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
@@ -7564,8 +7865,13 @@ exit 0
       this.setStatus('正在启动离线识别… （构建' + BUILD_TAG + '）', 'ok');
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
+      // 若正在录像：复用录像那一路 MediaStream，令浏览器把音频实时 POST 给 Vosk 进程，
+      // 全程只打开一次麦克风（避免录像+转写双开抢占麦克风导致转写无音频）。
+      const recStream = this._getRecorderStream();
+      this._streamMode = !!recStream;
+      const streamPort = this._streamMode ? 19531 : 0;
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
-      this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()))).then(
+      this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()), streamPort)).then(
         async () => {
           // worker 正常退出前，把最后几行诊断（含 ERR 真因）读完再收尾
           await this._flushRead();
@@ -7597,6 +7903,7 @@ exit 0
 
     _handleWorkerExit(errMsg) {
       this._stopPolling();
+      this._stopStreamFeed();
       this.listening = false;
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
@@ -7684,6 +7991,8 @@ exit 0
       } else {
         hint += ' Vosk=未找到（未放置 vosk 目录，仍在用 SAPI）';
       }
+      if (this._voskHb) hint += ' Vosk采集[' + this._voskHb + ']';
+      if (this._voskWav) hint += ' 录音=' + this._voskWav;
       if (this._sapiMissing) hint += ' 本机缺少 System.Speech 语音组件（SAPI 不可用）。';
       if (this._noZh) hint += ' 系统未安装中文语音识别器。';
       if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
@@ -7749,6 +8058,13 @@ exit 0
       // 注意：$eng.AudioLevel 恒为 0，不能用作“有没有声音”的判断，故不再显示电平。
       if (msg.indexOf('vosk_dir=') === 0) { this._voskDir = msg.slice('vosk_dir='.length); return; }
       if (msg.indexOf('vosk_failed=') === 0) { this._voskFailed = msg.slice('vosk_failed='.length); return; }
+      if (msg.indexOf('vosk_hb ') === 0) { this._voskHb = msg.slice(8); return; }
+      if (msg.indexOf('vosk_wav=') === 0) { this._voskWav = msg.slice('vosk_wav='.length); return; }
+      if (msg.indexOf('vosk_port=') === 0) {
+        const p = parseInt(msg.slice('vosk_port='.length), 10);
+        if (!isNaN(p) && this._streamMode) this._startStreamFeed(p);
+        return;
+      }
       if (msg.indexOf('round=') === 0) {
         const m = msg.match(/^round=(\d+)/);
         const n = m ? m[1] : '';
@@ -7797,6 +8113,7 @@ exit 0
       if (!this.listening) return;
       this.listening = false;
       this._stopPolling();
+      this._stopStreamFeed();
       this._engineActive = null;
       const full = msg + (this._workerAt ? ('\n出错位置：' + this._workerAt) : '');
       this.setStatus('识别出错：' + full, 'error');
@@ -7889,6 +8206,7 @@ exit 0
       const wasWeb = !!this.rec;
       this.listening = false;
       this._stopPolling();
+      this._stopStreamFeed();
       if (wasWeb) {
         try { this.rec.stop(); } catch (e) {}
         this.rec = null;
