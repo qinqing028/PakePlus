@@ -6557,6 +6557,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _modernLangs: '',
     _modernRecLang: '',
     _modernCompile: '',
+    _modernState: '',
+    _modernRecErr: '',
+    _modernGiveup: false,
     _privacy: '',
     _sapiMissing: false,
     _noZh: false,
@@ -6651,7 +6654,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r17.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r18.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6762,7 +6765,9 @@ try {
         'public static class FcStt {',
         '  static string Unwrap(Exception ex) {',
         '    while ((ex is AggregateException) && ex.InnerException != null) ex = ex.InnerException;',
-        '    return ex.GetType().Name + ": " + ex.Message;',
+        '    string hr = "";',
+        '    try { hr = " [0x" + unchecked((uint)ex.HResult).ToString("X8") + "]"; } catch {}',
+        '    return ex.GetType().FullName + hr + ": " + ex.Message;',
         '  }',
         '  /* Wait a WinRT IAsyncOperation without System.Runtime.WindowsRuntime (AsTask needs the',
         '     umbrella "Windows" winmd, which is absent on many machines). Poll Status instead. */',
@@ -6771,8 +6776,9 @@ try {
         '      int w = 0;',
         '      while (op.Status == AsyncStatus.Started && w < ms) { System.Threading.Thread.Sleep(50); w += 50; }',
         '      if (op.Status == AsyncStatus.Completed) return op.GetResults();',
+        '      if (op.Status == AsyncStatus.Error) { throw op.ErrorCode; }  // 重新抛出真实异常（带 HRESULT），不再吞掉',
         '      try { op.Cancel(); } catch {}',
-        '    } catch {}',
+        '    } catch (Exception wex) { throw wex; }',
         '    return null;',
         '  }',
         '  /* WinRT SpeechRecognizer requires the speech privacy policy to be accepted first.',
@@ -6826,13 +6832,22 @@ try {
         '            if (rec != null) rec.Dispose();',
         '            continue;',
         '          }',
+        '          int recErr = 0;',
+        '          bool gaveUp = false;',
         '          while (!File.Exists(stopFile)) {',
         '            string txt = null;',
         '            try {',
         '              var rr = WaitOp(rec.RecognizeAsync(), 7000);',
         '              if (rr != null) txt = rr.Text;',
+        '              recErr = 0;',
         '            } catch (Exception ex) {',
-        '              try { File.AppendAllText(outFile, "ERR:[r17] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              recErr++;',
+        '              try { File.AppendAllText(outFile, "DBG:modern_rec_err=" + Unwrap(ex) + "\\n", enc); } catch {}',
+        '              if (recErr >= 3) {',
+        '                try { File.AppendAllText(outFile, "DBG:modern_rec_giveup=1\\n", enc); } catch {}',
+        '                gaveUp = true;',
+        '                break;',
+        '              }',
         '              continue;',
         '            }',
         '            if (!string.IsNullOrEmpty(txt)) {',
@@ -6840,9 +6855,9 @@ try {
         '            }',
         '          }',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
-        '          return "ok";',
+        '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r17] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r18] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6870,8 +6885,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r17.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r17.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r18.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r18.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6921,7 +6936,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r17.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r18.cs'
       $src = @'
 ${cs}
 '@
@@ -6986,7 +7001,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r17] ' + $_.Exception.Message)
+    emit ('ERR:[r18] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7165,6 +7180,9 @@ exit 0
       this._modernLangs = '';
       this._modernRecLang = '';
       this._modernCompile = '';
+      this._modernState = '';
+      this._modernRecErr = '';
+      this._modernGiveup = false;
       this._privacy = '';
       this._sapiMissing = false;
       this._noZh = false;
@@ -7268,6 +7286,9 @@ exit 0
       if (this._sapiMissing) hint += ' 本机缺少 System.Speech 语音组件（SAPI 不可用）。';
       if (this._noZh) hint += ' 系统未安装中文语音识别器。';
       if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
+      if (this._modernState) hint += ' 识别器状态=' + this._modernState;
+      if (this._modernRecErr) hint += ' 识别错误=' + this._modernRecErr;
+      if (this._modernGiveup) hint += '（现代引擎连续出错，已降级到 SAPI）';
       if (this._privacy) hint += ' 隐私政策=' + this._privacy + (this._privacy.indexOf('1') < 0 ? '（未接受！需写注册表）' : '');
       if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
       if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
@@ -7306,6 +7327,9 @@ exit 0
       if (msg.indexOf('modern_langs=') === 0) { this._modernLangs = msg.slice('modern_langs='.length); return; }
       if (msg.indexOf('modern_rec_lang=') === 0) { this._modernRecLang = msg.slice('modern_rec_lang='.length); return; }
       if (msg.indexOf('modern_compile=') === 0) { this._modernCompile = msg.slice('modern_compile='.length); return; }
+      if (msg.indexOf('modern_state=') === 0) { this._modernState = msg.slice('modern_state='.length); return; }
+      if (msg.indexOf('modern_rec_err=') === 0) { this._modernRecErr = msg.slice('modern_rec_err='.length); return; }
+      if (msg.indexOf('modern_rec_giveup=1') === 0) { this._modernGiveup = true; return; }
       if (msg.indexOf('privacy_accepted=') === 0) { this._privacy = 'C#' + msg.slice('privacy_accepted='.length); return; }
       if (msg.indexOf('privacy_reg=') === 0) { if (this._privacy.indexOf('C#') !== 0) this._privacy = msg.slice('privacy_reg='.length); return; }
       if (msg.indexOf('sapi_missing=1') === 0) { this._sapiMissing = true; return; }
