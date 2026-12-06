@@ -6528,6 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
+  const BUILD_TAG = 'r23';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6550,6 +6551,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _idlePolls: 0,
     _lastDiag: '',
     _workerAt: '',
+    _rounds: '',
+    _voskDir: '',
+    _voskFailed: '',
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
@@ -6690,7 +6694,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r21.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r23.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6893,7 +6897,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r21] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r23] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6907,6 +6911,203 @@ try {
       ].join('\n');
     },
 
+    /* Vosk 离线神经识别用的 C#（P/Invoke libvosk.dll + winmm waveIn 采集 16k 单声道）。
+       说明：纯 P/Invoke，不依赖 WinMetadata；用 csc /target:library 运行时编译。
+       本方法用 JS 模板字面量承载 C# 源码（此处允许反引号），内部刻意不含反斜杠与 ${}，
+       以免破坏外层拼接。 */
+    _voskCsharpSource() {
+      return `using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class FcVosk {
+  const string DLL = "libvosk.dll";
+  static string _outFile;
+  static IntPtr _rec = IntPtr.Zero;
+  static volatile bool _stopping = false;
+  static readonly object _wlock = new object();
+
+  [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool SetDllDirectory(string lpPathName);
+  [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern IntPtr LoadLibraryW(string lpFileName);
+
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern void vosk_set_log_level(int l);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_model_new([MarshalAs(UnmanagedType.LPStr)] string path);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern void vosk_model_free(IntPtr m);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_new(IntPtr m, float rate);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern void vosk_recognizer_free(IntPtr r);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern int vosk_recognizer_accept_waveform(IntPtr r, IntPtr data, int len);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_result(IntPtr r);
+  [DllImport(DLL, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr vosk_recognizer_final_result(IntPtr r);
+
+  delegate void WaveInProc(IntPtr hwi, uint msg, IntPtr inst, IntPtr p1, IntPtr p2);
+  static WaveInProc _cb;
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct WAVEFORMATEX { public ushort wFormatTag; public ushort nChannels; public uint nSamplesPerSec; public uint nAvgBytesPerSec; public ushort nBlockAlign; public ushort wBitsPerSample; public ushort cbSize; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct WAVEHDR { public IntPtr lpData; public uint dwBufferLength; public uint dwBytesRecorded; public IntPtr dwUser; public uint dwFlags; public uint dwLoops; public IntPtr lpNext; public IntPtr reserved; }
+
+  [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr hwi, uint dev, ref WAVEFORMATEX fmt, WaveInProc cb, IntPtr inst, uint flags);
+  [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr hwi, IntPtr hdr, uint size);
+  [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr hwi, IntPtr hdr, uint size);
+  [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr hwi, IntPtr hdr, uint size);
+  [DllImport("winmm.dll")] static extern int waveInStart(IntPtr hwi);
+  [DllImport("winmm.dll")] static extern int waveInStop(IntPtr hwi);
+  [DllImport("winmm.dll")] static extern int waveInReset(IntPtr hwi);
+  [DllImport("winmm.dll")] static extern int waveInClose(IntPtr hwi);
+
+  const uint WAVE_MAPPER = 0xFFFFFFFF;
+  const uint CALLBACK_FUNCTION = 0x30000;
+  const uint WIM_DATA = 0x3C0;
+
+  public static void SetDllDir(string dir) {
+    try { SetDllDirectory(dir); } catch {}
+    try { LoadLibraryW(Path.Combine(dir, "libvosk.dll")); } catch {}
+  }
+
+  public static string Run(string outFile, string stopFile, string voskDir) {
+    _outFile = outFile;
+    _stopping = false;
+    string modelDir = FindModel(voskDir);
+    if (modelDir == null) { Emit("ERR:[vosk] 未找到模型目录（vosk-model-* 子目录）"); return "fail"; }
+    Emit("DBG:vosk_modeldir=" + modelDir);
+    IntPtr model = IntPtr.Zero;
+    try { vosk_set_log_level(-1); } catch {}
+    try { model = vosk_model_new(modelDir); }
+    catch (Exception ex) { Emit("ERR:[vosk] 模型加载异常: " + ex.Message); return "fail"; }
+    if (model == IntPtr.Zero) { Emit("ERR:[vosk] vosk_model_new 返回空，模型文件可能不完整"); return "fail"; }
+    _rec = vosk_recognizer_new(model, 16000.0f);
+    if (_rec == IntPtr.Zero) { Emit("ERR:[vosk] recognizer 创建失败"); try { vosk_model_free(model); } catch {} return "fail"; }
+    IntPtr hwi = IntPtr.Zero;
+    List<IntPtr> hdrs = new List<IntPtr>();
+    List<IntPtr> datas = new List<IntPtr>();
+    int hsize = Marshal.SizeOf(typeof(WAVEHDR));
+    try {
+      WAVEFORMATEX fmt = new WAVEFORMATEX();
+      fmt.wFormatTag = 1; fmt.nChannels = 1; fmt.nSamplesPerSec = 16000; fmt.wBitsPerSample = 16;
+      fmt.nBlockAlign = 2; fmt.nAvgBytesPerSec = 32000; fmt.cbSize = 0;
+      _cb = new WaveInProc(OnWave);
+      int rc = waveInOpen(out hwi, WAVE_MAPPER, ref fmt, _cb, IntPtr.Zero, CALLBACK_FUNCTION);
+      if (rc != 0) { Emit("ERR:[vosk] waveInOpen 失败 rc=" + rc + "（麦克风被占用或隐私未允许）"); return "fail"; }
+      int bufSize = 6400;
+      for (int i = 0; i < 6; i++) {
+        IntPtr data = Marshal.AllocHGlobal(bufSize);
+        WAVEHDR h = new WAVEHDR();
+        h.lpData = data; h.dwBufferLength = (uint)bufSize; h.dwBytesRecorded = 0;
+        h.dwUser = IntPtr.Zero; h.dwFlags = 0; h.dwLoops = 0; h.lpNext = IntPtr.Zero; h.reserved = IntPtr.Zero;
+        IntPtr hp = Marshal.AllocHGlobal(hsize);
+        Marshal.StructureToPtr(h, hp, false);
+        int pr = waveInPrepareHeader(hwi, hp, (uint)hsize);
+        int ab = waveInAddBuffer(hwi, hp, (uint)hsize);
+        hdrs.Add(hp); datas.Add(data);
+        if (pr != 0 || ab != 0) { Emit("DBG:vosk_buf_init pr=" + pr + " ab=" + ab); }
+      }
+      int st = waveInStart(hwi);
+      Emit("DBG:vosk_started rc=" + st);
+      while (!File.Exists(stopFile)) { Thread.Sleep(200); }
+      _stopping = true;
+      try { waveInStop(hwi); } catch {}
+      try { waveInReset(hwi); } catch {}
+      Thread.Sleep(150);
+      try {
+        string ft = ExtractText(PtrToUtf8(vosk_recognizer_final_result(_rec)));
+        if (!string.IsNullOrEmpty(ft)) Emit(ft);
+      } catch {}
+    } catch (Exception ex) {
+      Emit("ERR:[vosk] 运行异常: " + ex.GetType().FullName + ": " + ex.Message);
+      return "fail";
+    } finally {
+      if (hwi != IntPtr.Zero) {
+        for (int i = 0; i < hdrs.Count; i++) {
+          try { waveInUnprepareHeader(hwi, hdrs[i], (uint)hsize); } catch {}
+          try { Marshal.FreeHGlobal(hdrs[i]); } catch {}
+          try { Marshal.FreeHGlobal(datas[i]); } catch {}
+        }
+        try { waveInClose(hwi); } catch {}
+      }
+      if (_rec != IntPtr.Zero) { try { vosk_recognizer_free(_rec); } catch {} _rec = IntPtr.Zero; }
+      if (model != IntPtr.Zero) { try { vosk_model_free(model); } catch {} }
+    }
+    return "ok";
+  }
+
+  static void OnWave(IntPtr hwi, uint msg, IntPtr inst, IntPtr p1, IntPtr p2) {
+    try {
+      if (msg != WIM_DATA) return;
+      if (_stopping) return;
+      WAVEHDR h = (WAVEHDR)Marshal.PtrToStructure(p1, typeof(WAVEHDR));
+      if (h.dwBytesRecorded > 0 && _rec != IntPtr.Zero) {
+        int r = vosk_recognizer_accept_waveform(_rec, h.lpData, (int)h.dwBytesRecorded);
+        if (r > 0) {
+          string t = ExtractText(PtrToUtf8(vosk_recognizer_result(_rec)));
+          if (!string.IsNullOrEmpty(t)) Emit(t);
+        }
+      }
+      waveInAddBuffer(hwi, p1, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+    } catch {}
+  }
+
+  static string FindModel(string dir) {
+    try {
+      string[] ds = Directory.GetDirectories(dir, "vosk-model*");
+      if (ds != null && ds.Length > 0) return ds[0];
+      if (Directory.Exists(Path.Combine(dir, "am"))) return dir;
+      foreach (string sub in Directory.GetDirectories(dir)) {
+        if (Directory.Exists(Path.Combine(sub, "am"))) return sub;
+      }
+    } catch {}
+    return null;
+  }
+
+  static string PtrToUtf8(IntPtr p) {
+    if (p == IntPtr.Zero) return "";
+    int len = 0;
+    while (Marshal.ReadByte(p, len) != 0) len++;
+    if (len == 0) return "";
+    byte[] buf = new byte[len];
+    Marshal.Copy(p, buf, 0, len);
+    return Encoding.UTF8.GetString(buf);
+  }
+
+  static string ExtractText(string json) {
+    if (string.IsNullOrEmpty(json)) return "";
+    int i = json.IndexOf("text");
+    if (i < 0) return "";
+    int c = json.IndexOf((char)58, i);
+    if (c < 0) return "";
+    int q = json.IndexOf((char)34, c);
+    if (q < 0) return "";
+    StringBuilder sb = new StringBuilder();
+    for (int k = q + 1; k < json.Length; k++) {
+      char ch = json[k];
+      if (ch == (char)92) {
+        k++;
+        if (k < json.Length) {
+          char e = json[k];
+          if (e == (char)110) sb.Append((char)10);
+          else if (e == (char)116) sb.Append((char)9);
+          else sb.Append(e);
+        }
+      } else if (ch == (char)34) { break; }
+      else { sb.Append(ch); }
+    }
+    return sb.ToString().Replace(" ", "");
+  }
+
+  static void Emit(string s) {
+    if (string.IsNullOrEmpty(s) || _outFile == null) return;
+    lock (_wlock) {
+      try { File.AppendAllText(_outFile, s + ((char)10), new UTF8Encoding(false)); } catch {}
+    }
+  }
+}`;
+    },
+
     /* 长驻识别进程脚本：
        - 启动时自清理（杀上一轮孤儿进程、清空输出文件）→ 省去前端额外一次 PS 调用，启动更快
        - 现代引擎失败过则写标记文件，下次直接跳过，避免重复 csc 编译拖慢启动
@@ -6915,14 +7116,15 @@ try {
        行协议：ENG:<engine> / ERR:<msg>（致命）/ DBG:<msg>（诊断，不进文本）/ 正常句子 */
     _workerScript(devB64) {
       const cs = this._csharpSource();
+      const vcs = this._voskCsharpSource();
       const d = devB64 || '';
       return `
 $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r21.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r21.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r23.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r23.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6986,7 +7188,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r21.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r23.cs'
       $src = @'
 ${cs}
 '@
@@ -7051,8 +7253,58 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r21] ' + $_.Exception.Message)
+    emit ('ERR:[r23] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
+  }
+}
+
+# ---- Vosk 离线神经识别（随安装包内置，优先于 SAPI） ----
+# 在若干候选目录里找 libvosk.dll；找不到则跳过，自然回退 SAPI。
+$voskDir = ''
+$vCands = @()
+if ($env:FC_STT_VOSK) { $vCands += $env:FC_STT_VOSK }
+try { $vCands += (Join-Path ([System.IO.Directory]::GetCurrentDirectory()) 'vosk') } catch {}
+try { $vCands += (Join-Path $env:LOCALAPPDATA 'FC-STT\\vosk') } catch {}
+try { $vCands += (Join-Path $env:TEMP 'fc-stt-vosk') } catch {}
+foreach ($vc in $vCands) {
+  try { if ($vc -and (Test-Path -LiteralPath (Join-Path $vc 'libvosk.dll'))) { $voskDir = $vc; break } } catch {}
+}
+emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
+if ($voskDir) {
+  try {
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r23.dll'
+    if (-not (Test-Path -LiteralPath $vDll)) {
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r23.cs'
+      $vSrc = @'
+${vcs}
+'@
+      [System.IO.File]::WriteAllText($vCs, $vSrc, $utf8)
+      $cscV = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
+      if (-not (Test-Path $cscV)) { $cscV = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }
+      if (-not (Test-Path $cscV)) { throw 'csc.exe not found' }
+      $vArgs = @('/nologo','/target:library','/platform:anycpu',('/out:' + $vDll), $vCs)
+      $vq = @(); foreach ($a in $vArgs) { $vq += ('"' + $a + '"') }
+      $vpsi = New-Object System.Diagnostics.ProcessStartInfo
+      $vpsi.FileName = $cscV
+      $vpsi.Arguments = ($vq -join ' ')
+      $vpsi.RedirectStandardOutput = $true
+      $vpsi.RedirectStandardError = $true
+      $vpsi.UseShellExecute = $false
+      $vpsi.CreateNoWindow = $true
+      $vp = [System.Diagnostics.Process]::Start($vpsi)
+      $vco = $vp.StandardOutput.ReadToEnd()
+      $vce = $vp.StandardError.ReadToEnd()
+      $vp.WaitForExit()
+      if ($vp.ExitCode -ne 0) { throw ('csc: ' + (($vco + ' ' + $vce).Trim())) }
+    }
+    Add-Type -Path $vDll
+    [FcVosk]::SetDllDir($voskDir)
+    emit 'ENG:vosk'
+    $vr = [FcVosk]::Run($script:out, $script:stop, $voskDir)
+    if ($vr -eq 'ok') { exit 0 }
+    emit ('DBG:vosk_failed=' + $vr)
+  } catch {
+    emit ('ERR:[vosk] ' + $_.Exception.Message)
   }
 }
 
@@ -7127,30 +7379,28 @@ emit 'DBG:sapi_ready=1'
 # 不再让它冒泡成 CLIXML 吞掉真因，而是把 类型/消息/HRESULT/出错位置/调用栈 写进输出文件，
 # 前端解析后直接显示——这是定位“手动能跑、应用里崩”的关键。
 try {
-$script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(3)
-$script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(8)
-$silenceTicks = 0
-# 上报麦克风电平仅作诊断展示：部分声卡（如 Cirrus Logic CS4208）不向 SAPI 暴露电平，恒为 0，
-# 但不影响识别。绝不能用电平=0 判断“没声音”，应以 Recognize() 是否返回文字为准。
-# 之后每轮 Recognize() 前后各上报一次；静音时 InitialSilenceTimeout=3s 会让 Recognize 很快返回，
-# 因此诊断值最多滞后约 3s，无需另起线程（线程/定时器在 -EncodedCommand 宿主里不稳）。
-try { emit ('DBG:audio_level=' + [int]$script:eng.AudioLevel) } catch {}
+# 与“手动 PowerShell 已验证可用”的写法严格对齐：
+#   1) 不再设置 InitialSilenceTimeout / BabbleTimeout（手动可用版本没有这两行；
+#      而应用内日志恰好停在 default_rec_device 之后、audio_level 之前，中间只有这两条赋值）
+#   2) 用 Recognize(TimeSpan) 限时 2 秒一轮，而不是无限阻塞的 Recognize()
+# 注意：$eng.AudioLevel 恒为 0（未订阅 AudioLevelUpdated 事件时不更新），不能据此判断有无声音，
+#       所以不再上报电平/无声音告警，改为上报轮次，避免误报“未收到麦克风信号”。
+$round = 0
+$slice = [TimeSpan]::FromSeconds(2)
+emit 'DBG:loop_start=1'
 while (-not (Test-Path -LiteralPath $script:stop)) {
-  try { emit ('DBG:audio_level=' + [int]$script:eng.AudioLevel) } catch {}
+  $round++
   $r = $null
-  try { $r = $script:eng.Recognize() } catch {
+  try { $r = $script:eng.Recognize($slice) } catch {
     emit ('DBG:recognize_err ' + $_.Exception.Message)
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 300
     continue
   }
   if ($r -and $r.Text) {
-    $silenceTicks = 0
+    emit ('DBG:round=' + $round + ' got=1')
     emit $r.Text
   } else {
-    $silenceTicks++
-    $lvl = 0
-    try { $lvl = [int]$script:eng.AudioLevel } catch {}
-    emit ('DBG:silence ' + $silenceTicks + ' audio=' + $lvl)
+    emit ('DBG:round=' + $round + ' got=0')
   }
 }
 } catch {
@@ -7247,6 +7497,9 @@ exit 0
       this._engineActive = null;
       this._lastDiag = '';
       this._workerAt = '';
+      this._rounds = '';
+      this._voskDir = '';
+      this._voskFailed = '';
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
@@ -7271,7 +7524,7 @@ exit 0
       this.syncBtn();
       // 注意：不再先单独调用 _resetScript()——worker 启动时会自清理孤儿进程与文件，
       // 省去一次 PowerShell 冷启动，显著加快“开始转写”的响应速度。
-      this.setStatus('正在启动离线识别…', 'ok');
+      this.setStatus('正在启动离线识别… （构建' + BUILD_TAG + '）', 'ok');
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
@@ -7373,7 +7626,13 @@ exit 0
       if (this._hintShown || !this.listening || this.finalText.trim()) return;
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
-      let hint = '已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
+      let hint = '【构建' + BUILD_TAG + '】已聆听超过 ' + (SILENCE_HINT_MS / 1000) + ' 秒但未识别到文字。';
+      if (this._voskDir) {
+        hint += ' Vosk目录=' + this._voskDir;
+        if (this._voskFailed) hint += '（Vosk失败：' + this._voskFailed + '）';
+      } else {
+        hint += ' Vosk=未找到（未放置 vosk 目录，仍在用 SAPI）';
+      }
       if (this._sapiMissing) hint += ' 本机缺少 System.Speech 语音组件（SAPI 不可用）。';
       if (this._noZh) hint += ' 系统未安装中文语音识别器。';
       if (this._modernCompile) hint += ' 现代引擎编译=' + this._modernCompile + '。';
@@ -7381,7 +7640,7 @@ exit 0
       if (this._modernRecErr) hint += ' 识别错误=' + this._modernRecErr;
       if (this._modernGiveup) hint += '（现代引擎连续出错，已降级到 SAPI）';
       if (this._privacy) hint += ' 隐私政策=' + this._privacy + (this._privacy.indexOf('1') < 0 ? '（未接受！需写注册表）' : '');
-      if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（部分声卡恒为0，不代表没声音）' : '');
+      if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
       if (this._micConsent) hint += ' 桌面应用麦克风权限=' + this._micConsent + (/deny/i.test(this._micConsent) ? '（被拒绝！）' : '');
       if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
@@ -7405,6 +7664,7 @@ exit 0
     _onEngine(name) {
       this._engineActive = name;
       const labels = {
+        vosk: 'Vosk 离线神经识别（离线）',
         modern: 'Windows 现代语音识别（离线）',
         legacy: 'Windows 本地连续识别（离线 · SAPI）'
       };
@@ -7434,16 +7694,16 @@ exit 0
         if (m) this._audioLevel = parseInt(m[1], 10);
         return;
       }
-      // 定时器/主循环实时上报的麦克风电平，优先用于诊断
-      if (msg.indexOf('audio_level=') === 0) {
-        const v = parseInt(msg.slice('audio_level='.length), 10);
-        if (!isNaN(v)) {
-          this._audioLevel = v;
-          // 聆听中即时在状态栏显示电平，让用户一眼看出“麦克风有没有收到声音”
-          if (this.listening && !this._hintShown) {
-            const note = v <= 0 ? '（部分声卡不显示电平，不影响识别，请正常说话）' : '';
-            this.setStatus('正在聆听… · Windows 本地识别（SAPI）· 麦克风电平=' + v + note, 'ok');
-          }
+      // 每轮识别回传：轮次递增说明 worker 正常在听（存活性指示）。
+      // 注意：$eng.AudioLevel 恒为 0，不能用作“有没有声音”的判断，故不再显示电平。
+      if (msg.indexOf('vosk_dir=') === 0) { this._voskDir = msg.slice('vosk_dir='.length); return; }
+      if (msg.indexOf('vosk_failed=') === 0) { this._voskFailed = msg.slice('vosk_failed='.length); return; }
+      if (msg.indexOf('round=') === 0) {
+        const m = msg.match(/^round=(\d+)/);
+        const n = m ? m[1] : '';
+        this._rounds = n;
+        if (this.listening && !this._hintShown) {
+          this.setStatus('正在聆听… · Windows 本地识别（SAPI）· 第 ' + n + ' 轮 · 请对着麦克风说话', 'ok');
         }
         return;
       }
