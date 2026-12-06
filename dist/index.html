@@ -6565,6 +6565,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _noZh: false,
     _audioLevel: null,
     _noAudioWarned: false,
+    _micConsent: '',
+    _micConsentWarned: false,
 
     hasOffline() { return u.tauriReady(); },
 
@@ -6654,7 +6656,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r18.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r19.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6857,7 +6859,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r18] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r19] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6885,8 +6887,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r18.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r18.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r19.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r19.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -6903,9 +6905,12 @@ try { [System.IO.File]::WriteAllText($script:out, '', $utf8) } catch {}
 if (Test-Path -LiteralPath $script:stop) { try { Remove-Item -LiteralPath $script:stop -Force } catch {} }
 try { [System.IO.File]::WriteAllText($pidf, [string]$PID, [System.Text.Encoding]::ASCII) } catch {}
 
+# 主线程 emit 与定时器线程都要写输出文件，用 Monitor 锁串行化，防止两行写穿插把识别文本弄脏
+$script:writeLock = New-Object Object
 function emit($s) {
   if ($null -eq $s) { return }
-  try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } catch {}
+  [System.Threading.Monitor]::Enter($script:writeLock)
+  try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } finally { [System.Threading.Monitor]::Exit($script:writeLock) }
 }
 
 # ---- probe WinMetadata ----
@@ -6915,8 +6920,11 @@ if (Test-Path -LiteralPath $wmDir) { $wmAll = @(Get-ChildItem -LiteralPath $wmDi
 $found = @($wmAll | ForEach-Object { [System.IO.Path]::GetFileName($_) })
 emit ('DBG:winmd=' + $(if ($found.Count -eq 0) { '(none)' } else { $found -join ',' }))
 emit ('DBG:target_device=' + $(if ($targetDev) { $targetDev } else { '(none)' }))
-$useModern = ($found -contains 'Windows.Media.winmd') -or ($found -contains 'Windows.winmd')
-if ($useModern -and (Test-Path -LiteralPath $failFlag)) { $useModern = $false; emit 'DBG:modern_skipped(prev_fail)' }
+# PakePlus/Tauri 打包出的是【非打包】Win32 桌面应用，而 Windows.Media.SpeechRecognition
+# 要求应用具有 MSIX 包身份（packaged 或 packaged-with-external-location），否则每次
+# RecognizeAsync 都抛 InvalidOperationException。因此现代引擎路径对本打包方式永远不可用，
+# 直接走 SAPI（System.Speech）——它已确认在本机装有 zh-CN，且非打包应用可用。
+$useModern = $false
 
 # 接受 WinRT 语音隐私政策：非打包桌面应用不会弹同意框，必须写注册表，否则识别时报
 # "The speech privacy policy was not accepted prior to attempting a speech recognition."
@@ -6930,13 +6938,24 @@ foreach ($pk in $privKeys) {
 $privVal = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy' -Name HasAccepted -ErrorAction SilentlyContinue).HasAccepted
 emit ('DBG:privacy_reg=' + $(if ($null -eq $privVal) { '(not_set)' } else { $privVal }))
 
+# ---- 麦克风隐私：桌面应用麦克风访问是否被系统设置拒绝 ----
+# 常见坑：WebView2 的 getUserMedia 能用（走浏览器权限），但 SAPI 是桌面应用，
+# 若「设置 → 隐私和安全性 → 麦克风 → 允许桌面应用访问麦克风」被关，SAPI 收不到任何声音。
+$micConsent = '(not_set)'
+try {
+  $micKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+  $mv = (Get-ItemProperty -LiteralPath $micKey -Name Value -ErrorAction SilentlyContinue).Value
+  if ($mv) { $micConsent = $mv }
+} catch {}
+emit ('DBG:mic_consent=' + $micConsent)
+
 $script:prevDev = ''
 
 if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r18.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r19.cs'
       $src = @'
 ${cs}
 '@
@@ -7001,7 +7020,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r18] ' + $_.Exception.Message)
+    emit ('ERR:[r19] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7059,9 +7078,9 @@ if (Test-Path -LiteralPath $script:dllPath) {
 }
 try {
   $ci = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')
-  $eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci
-  $eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
-  $eng.SetInputToDefaultAudioDevice()
+  $script:eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci
+  $script:eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+  $script:eng.SetInputToDefaultAudioDevice()
 } catch {
   emit ('ERR:init ' + $_.Exception.Message)
   if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
@@ -7072,13 +7091,35 @@ try {
   if (-not $defRec) { $defRec = '(未读取到)' }
   emit ('DBG:default_rec_device=' + $defRec)
 } catch { emit 'DBG:default_rec_device=(读取失败)' }
-$eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(8)
-$eng.BabbleTimeout = [TimeSpan]::FromSeconds(15)
+$script:eng.InitialSilenceTimeout = [TimeSpan]::FromSeconds(4)
+$script:eng.BabbleTimeout = [TimeSpan]::FromSeconds(10)
 $silenceTicks = 0
 $audioZeroTicks = 0
+$script:audioZeroCount = 0
+# 独立线程定时器：每 1.5s 读取一次麦克风电平并写入输出，不依赖 Recognize() 返回。
+# 这样即使 Recognize() 在静音/噪声下阻塞，前端也能在 ~2s 内看到 麦克风电平= 值，快速定位
+# 「SAPI 是否收到声音」（0=收不到；>0=有声音但识别不出）。
+$script:audioTimer = New-Object System.Threading.Timer(
+  [System.Threading.TimerCallback]{
+    try {
+      $lvl = 0
+      try { $lvl = [int]$script:eng.AudioLevel } catch {}
+      [System.Threading.Monitor]::Enter($script:writeLock)
+      try {
+        [System.IO.File]::AppendAllText($script:out, ('DBG:audio_level=' + $lvl + [string][char]10), $utf8)
+        if ($lvl -le 0) {
+          $script:audioZeroCount++
+          if ($script:audioZeroCount -ge 3) {
+            [System.IO.File]::AppendAllText($script:out, ('DBG:no_audio_signal=1' + [string][char]10), $utf8)
+            $script:audioZeroCount = 0
+          }
+        } else { $script:audioZeroCount = 0 }
+      } finally { [System.Threading.Monitor]::Exit($script:writeLock) }
+    } catch {}
+  }, $null, 1200, 1500)
 while (-not (Test-Path -LiteralPath $script:stop)) {
   $r = $null
-  try { $r = $eng.Recognize() } catch {
+  try { $r = $script:eng.Recognize() } catch {
     emit ('DBG:recognize_err ' + $_.Exception.Message)
     Start-Sleep -Milliseconds 500
     continue
@@ -7090,7 +7131,7 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
   } else {
     $silenceTicks++
     $lvl = 0
-    try { $lvl = [int]$eng.AudioLevel } catch {}
+    try { $lvl = [int]$script:eng.AudioLevel } catch {}
     if ($lvl -le 0) { $audioZeroTicks++ } else { $audioZeroTicks = 0 }
     emit ('DBG:silence ' + $silenceTicks + ' audio=' + $lvl)
     if ($audioZeroTicks -ge 3) {
@@ -7099,9 +7140,10 @@ while (-not (Test-Path -LiteralPath $script:stop)) {
     }
   }
 }
-try { $eng.RecognizeAsyncCancel() } catch {}
+try { $script:audioTimer.Dispose() } catch {}
+try { $script:eng.RecognizeAsyncCancel() } catch {}
 Start-Sleep -Milliseconds 150
-try { $eng.Dispose() } catch {}
+try { $script:eng.Dispose() } catch {}
 if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
 try { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-prevdev.txt') -Force -ErrorAction SilentlyContinue } catch {}
 exit 0
@@ -7188,6 +7230,8 @@ exit 0
       this._noZh = false;
       this._audioLevel = null;
       this._noAudioWarned = false;
+      this._micConsent = '';
+      this._micConsentWarned = false;
       this.clearErr();
       this._startTs = Date.now();
       this.syncBtn();
@@ -7291,6 +7335,7 @@ exit 0
       if (this._modernGiveup) hint += '（现代引擎连续出错，已降级到 SAPI）';
       if (this._privacy) hint += ' 隐私政策=' + this._privacy + (this._privacy.indexOf('1') < 0 ? '（未接受！需写注册表）' : '');
       if (this._audioLevel !== null) hint += ' 麦克风电平=' + this._audioLevel + (this._audioLevel <= 0 ? '（0=收不到声音）' : '');
+      if (this._micConsent) hint += ' 桌面应用麦克风权限=' + this._micConsent + (/deny/i.test(this._micConsent) ? '（被拒绝！）' : '');
       if (this._defaultRecDevice) hint += ' 默认录音设备=' + this._defaultRecDevice;
       if (this._modernLangs) hint += ' 现代引擎支持语言=' + this._modernLangs;
       if (this._modernRecLang) hint += ' 当前识别语言=' + this._modernRecLang;
@@ -7337,6 +7382,23 @@ exit 0
       if (msg.indexOf('silence ') === 0) {
         const m = msg.match(/audio=(-?\d+)/);
         if (m) this._audioLevel = parseInt(m[1], 10);
+        return;
+      }
+      // 定时器实时上报的麦克风电平（不依赖 Recognize 返回），优先用于诊断
+      if (msg.indexOf('audio_level=') === 0) {
+        const v = parseInt(msg.slice('audio_level='.length), 10);
+        if (!isNaN(v)) this._audioLevel = v;
+        return;
+      }
+      // 桌面应用麦克风访问是否被系统隐私设置拒绝（WebView2 能用但 SAPI 收不到声的主因之一）
+      if (msg.indexOf('mic_consent=') === 0) {
+        this._micConsent = msg.slice('mic_consent='.length);
+        if (/deny/i.test(this._micConsent) && this.listening && !this._micConsentWarned) {
+          this._micConsentWarned = true;
+          const t = '系统已禁止桌面应用访问麦克风（SAPI 收不到声音）。请打开：设置 → 隐私和安全性 → 麦克风 → 开启「允许桌面应用访问麦克风」。';
+          this.setStatus(t, 'error');
+          u.toast('语音转写：' + t, 'error', 9000);
+        }
         return;
       }
       if (msg.indexOf('no_audio_signal=1') === 0) {
