@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r34';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r35';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6713,7 +6713,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r34.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r35.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6918,7 +6918,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r34] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r35] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -7416,8 +7416,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r34.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r34.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r35.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r35.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7483,7 +7483,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r34.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r35.cs'
       $src = @'
 ${cs}
 '@
@@ -7548,7 +7548,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r34] ' + $_.Exception.Message)
+    emit ('ERR:[r35] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7575,9 +7575,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($recordOnly -or $voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r34.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r35.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r34.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r35.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -8016,11 +8016,11 @@ exit 0
         "$exe = " + q(this._whisperExe),
         "$mdir = " + q(this._whisperModel),
         "$res = Join-Path $env:TEMP 'fc-stt-qwen.txt'",
-        "$log = Join-Path $env:TEMP 'fc-stt-qwen-log.txt'",
+        "$out = Join-Path $env:TEMP 'fc-stt-qwen-stdout.txt'",
+        "$errf = Join-Path $env:TEMP 'fc-stt-qwen-stderr.txt'",
         "Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue",
-        "Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue",
-        "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}",
-        "$OutputEncoding = [Text.Encoding]::UTF8",
+        "Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue",
+        "Remove-Item -LiteralPath $errf -Force -ErrorAction SilentlyContinue",
         // 进程被结束时 WAV 头可能还是全零占位，这里整段重写标准 44 字节头，保证 whisper 能读
         "try { $len = (Get-Item -LiteralPath $wav).Length; if ($len -ge 44) { $dl = [int]($len - 44); $h = New-Object byte[] 44; $h[0]=0x52;$h[1]=0x49;$h[2]=0x46;$h[3]=0x46; [Array]::Copy([BitConverter]::GetBytes([int](36+$dl)),0,$h,4,4); $h[8]=0x57;$h[9]=0x41;$h[10]=0x56;$h[11]=0x45; $h[12]=0x66;$h[13]=0x6d;$h[14]=0x74;$h[15]=0x20; [Array]::Copy([BitConverter]::GetBytes([int]16),0,$h,16,4); $h[20]=1;$h[22]=1; [Array]::Copy([BitConverter]::GetBytes([int]16000),0,$h,24,4); [Array]::Copy([BitConverter]::GetBytes([int]32000),0,$h,28,4); $h[32]=2;$h[34]=16; $h[36]=0x64;$h[37]=0x61;$h[38]=0x74;$h[39]=0x61; [Array]::Copy([BitConverter]::GetBytes([int]$dl),0,$h,40,4); $fs=[IO.File]::Open($wav,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite); $fs.Position=0; $fs.Write($h,0,44); $fs.Flush(); $fs.Close() } } catch {}",
         "$ec = -99",
@@ -8029,11 +8029,10 @@ exit 0
         "$en = Join-Path $mdir 'encoder.int8.onnx'",
         "$de = Join-Path $mdir 'decoder.int8.onnx'",
         "$tk = Join-Path $mdir 'tokenizer'",
-        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { Push-Location -LiteralPath $mdir; & $exe ('--qwen3-asr-conv-frontend=' + $cf) ('--qwen3-asr-encoder=' + $en) ('--qwen3-asr-decoder=' + $de) ('--qwen3-asr-tokenizer=' + $tk) '--qwen3-asr-max-new-tokens=512' '--num-threads=2' $wav *> $log; $ec = $LASTEXITCODE; Pop-Location } catch { $err = $_.Exception.Message; $ec = -98; try { Pop-Location } catch {} } }",
+        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { $qa = @(('--qwen3-asr-conv-frontend=' + $cf), ('--qwen3-asr-encoder=' + $en), ('--qwen3-asr-decoder=' + $de), ('--qwen3-asr-tokenizer=' + $tk), '--qwen3-asr-max-new-tokens=512', '--num-threads=4', $wav); $p = Start-Process -FilePath $exe -ArgumentList $qa -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $errf; $ec = $p.ExitCode } catch { $err = $_.Exception.Message; $ec = -98 } }",
         "$txt = ''",
-        "try { if (Test-Path -LiteralPath $log) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($log, [Text.Encoding]::UTF8)) { if ($ln -match '^\\s*[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()) } }; $txt = $sb.ToString() } } catch {}",
-        "if (-not $txt) { try { foreach ($ln in [IO.File]::ReadAllLines($log, [Text.Encoding]::UTF8)) { $t=$ln.Trim(); if ($t -and $t -notmatch '=' -and $t -notmatch '^(Creating|Recognizer|Started|Reading)' -and $t -match '[\\u4e00-\\u9fff]') { $txt += $t } } } catch {} }",
-        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; try { if (Test-Path -LiteralPath $log) { $L=[IO.File]::ReadAllText($log, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; $tail=$L } } catch {}; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
+        "try { if (Test-Path -LiteralPath $out) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)) { $t = $ln.Trim(); if (-not $t) { continue }; if ($t -match '\\.wav:\\s*(.*)$') { $t = $matches[1].Trim() }; if (-not $t) { continue }; if ($t -match '^[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()); continue }; if ($t -match '=') { continue }; if ($t -match '^(Creating|Recognizer|Started|Reading|VadModelConfig|OfflineRecognizerConfig)') { continue }; if ($t -match '[\\u4e00-\\u9fff]') { [void]$sb.Append($t) } }; $txt = $sb.ToString() } } catch {}",
+        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; foreach ($lf in @($errf, $out)) { try { if (Test-Path -LiteralPath $lf) { $L=[IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; if ($L.Trim()) { $tail += '[' + (Split-Path -Leaf $lf) + '] ' + $L } } } catch {} }; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
       ].join('; ');
     },
