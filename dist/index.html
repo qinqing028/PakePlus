@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r33';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r34';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6713,7 +6713,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r33.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r34.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6918,7 +6918,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r33] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r34] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -7416,8 +7416,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r33.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r33.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r34.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r34.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7483,7 +7483,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r33.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r34.cs'
       $src = @'
 ${cs}
 '@
@@ -7548,7 +7548,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r33] ' + $_.Exception.Message)
+    emit ('ERR:[r34] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7575,9 +7575,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($recordOnly -or $voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r33.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r34.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r33.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r34.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7981,18 +7981,20 @@ exit 0
     _whisperDetectScript() {
       return [
         "$dirs = @()",
-        "if ($env:FC_STT_WHISPER_DIR) { $dirs += $env:FC_STT_WHISPER_DIR }",
-        "$dirs += 'D:\\hhsp\\whisper'",
-        "try { $dirs += (Join-Path $env:LOCALAPPDATA 'FC-STT\\whisper') } catch {}",
-        "try { $dirs += (Join-Path ([System.IO.Directory]::GetCurrentDirectory()) 'whisper') } catch {}",
-        "$exe=''; $model=''",
+        "if ($env:FC_STT_QWEN_DIR) { $dirs += $env:FC_STT_QWEN_DIR }",
+        "$dirs += 'D:\\hhsp\\qwen'",
+        "try { $dirs += (Join-Path $env:LOCALAPPDATA 'FC-STT\\qwen') } catch {}",
+        "try { $dirs += (Join-Path ([System.IO.Directory]::GetCurrentDirectory()) 'qwen') } catch {}",
+        "$exe=''; $mdir=''",
         "foreach ($d in $dirs) { if (-not $d) { continue }",
-        "  if (-not $exe) { foreach ($n in @('whisper-cli.exe','main.exe')) { $p=Join-Path $d $n; if (Test-Path -LiteralPath $p) { $exe=$p; break } } }",
-        "  if (-not $model) { try { $ms=@(Get-ChildItem -LiteralPath $d -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\\.en\\.' }); if ($ms.Count -eq 0) { $ms=@(Get-ChildItem -LiteralPath $d -Filter 'ggml-*.bin' -ErrorAction SilentlyContinue) }; if ($ms.Count -gt 0) { $model=$ms[0].FullName } } catch {} }",
+        "  if (-not $exe) { $p=Join-Path $d 'sherpa-onnx-offline.exe'; if (Test-Path -LiteralPath $p) { $exe=$p } }",
+        "  if (-not $exe) { try { $e=Get-ChildItem -LiteralPath $d -Recurse -Filter 'sherpa-onnx-offline.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($e) { $exe=$e.FullName } } catch {} }",
+        "  if (-not $mdir) { try { if ((Test-Path -LiteralPath (Join-Path $d 'encoder.int8.onnx')) -and (Test-Path -LiteralPath (Join-Path $d 'conv_frontend.onnx')) -and (Test-Path -LiteralPath (Join-Path $d 'decoder.int8.onnx'))) { $mdir=$d } } catch {} }",
+        "  if (-not $mdir) { try { $sub=Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'encoder.int8.onnx') } | Select-Object -First 1; if ($sub) { $mdir=$sub.FullName } } catch {} }",
         "}",
-        "if (-not $exe -and $env:FC_STT_WHISPER_EXE) { $exe=$env:FC_STT_WHISPER_EXE }",
-        "if (-not $model -and $env:FC_STT_WHISPER_MODEL) { $model=$env:FC_STT_WHISPER_MODEL }",
-        "if ($exe -and $model) { 'OK|' + $exe + '|' + $model } else { 'NO|' + $exe + '|' + $model }"
+        "if (-not $exe -and $env:FC_STT_QWEN_EXE) { $exe=$env:FC_STT_QWEN_EXE }",
+        "if (-not $mdir -and $env:FC_STT_QWEN_MODEL) { $mdir=$env:FC_STT_QWEN_MODEL }",
+        "if ($exe -and $mdir) { 'OK|' + $exe + '|' + $mdir } else { 'NO|' + $exe + '|' + $mdir }"
       ].join('; ');
     },
 
@@ -8012,31 +8014,33 @@ exit 0
       return [
         "$wav = " + q(wav),
         "$exe = " + q(this._whisperExe),
-        "$model = " + q(this._whisperModel),
-        "$wdir = Split-Path -Parent $exe",
-        "$mname = Split-Path -Leaf $model",
-        "$res = Join-Path $env:TEMP 'fc-stt-whisper.txt'",
-        "$log = Join-Path $env:TEMP 'fc-stt-whisper-log.txt'",
+        "$mdir = " + q(this._whisperModel),
+        "$res = Join-Path $env:TEMP 'fc-stt-qwen.txt'",
+        "$log = Join-Path $env:TEMP 'fc-stt-qwen-log.txt'",
         "Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue",
         "Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue",
-        "Remove-Item -LiteralPath ($wav + '.txt') -Force -ErrorAction SilentlyContinue",
-        "Remove-Item -LiteralPath ([IO.Path]::ChangeExtension($wav, '.txt')) -Force -ErrorAction SilentlyContinue",
-        "function Read-WOut { foreach ($c in @($wav + '.txt', [IO.Path]::ChangeExtension($wav,'.txt'))) { if (Test-Path -LiteralPath $c) { try { $v = [IO.File]::ReadAllText($c, [Text.Encoding]::UTF8); if ($v -and $v.Trim().Length -gt 0) { return $v } } catch {} } }; return '' }",
+        "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}",
+        "$OutputEncoding = [Text.Encoding]::UTF8",
         // 进程被结束时 WAV 头可能还是全零占位，这里整段重写标准 44 字节头，保证 whisper 能读
         "try { $len = (Get-Item -LiteralPath $wav).Length; if ($len -ge 44) { $dl = [int]($len - 44); $h = New-Object byte[] 44; $h[0]=0x52;$h[1]=0x49;$h[2]=0x46;$h[3]=0x46; [Array]::Copy([BitConverter]::GetBytes([int](36+$dl)),0,$h,4,4); $h[8]=0x57;$h[9]=0x41;$h[10]=0x56;$h[11]=0x45; $h[12]=0x66;$h[13]=0x6d;$h[14]=0x74;$h[15]=0x20; [Array]::Copy([BitConverter]::GetBytes([int]16),0,$h,16,4); $h[20]=1;$h[22]=1; [Array]::Copy([BitConverter]::GetBytes([int]16000),0,$h,24,4); [Array]::Copy([BitConverter]::GetBytes([int]32000),0,$h,28,4); $h[32]=2;$h[34]=16; $h[36]=0x64;$h[37]=0x61;$h[38]=0x74;$h[39]=0x61; [Array]::Copy([BitConverter]::GetBytes([int]$dl),0,$h,40,4); $fs=[IO.File]::Open($wav,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite); $fs.Position=0; $fs.Write($h,0,44); $fs.Flush(); $fs.Close() } } catch {}",
         "$ec = -99",
         "$err = ''",
-        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 whisper 可执行文件: ' + $exe } elseif (-not (Test-Path -LiteralPath $model)) { $err = '未找到模型: ' + $model } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { Push-Location -LiteralPath $wdir; & $exe -m $mname -f $wav -l zh -otxt -nt *> $log; $ec = $LASTEXITCODE; Pop-Location } catch { $err = $_.Exception.Message; $ec = -98; try { Pop-Location } catch {} } }",
-        "$txt = Read-WOut",
-        "if (-not $txt) { try { Push-Location -LiteralPath $wdir; & $exe -m $mname -f $wav -l zh -otxt -nt -t 2 *> $log; $ec = $LASTEXITCODE; Pop-Location; $txt = Read-WOut } catch {} }",
-        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; try { if (Test-Path -LiteralPath $log) { $L=[IO.File]::ReadAllText($log, [Text.Encoding]::UTF8); if ($L.Length -gt 800) { $L=$L.Substring($L.Length-800) }; $tail=$L } } catch {}; $m = 'ERR: whisper 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
+        "$cf = Join-Path $mdir 'conv_frontend.onnx'",
+        "$en = Join-Path $mdir 'encoder.int8.onnx'",
+        "$de = Join-Path $mdir 'decoder.int8.onnx'",
+        "$tk = Join-Path $mdir 'tokenizer'",
+        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { Push-Location -LiteralPath $mdir; & $exe ('--qwen3-asr-conv-frontend=' + $cf) ('--qwen3-asr-encoder=' + $en) ('--qwen3-asr-decoder=' + $de) ('--qwen3-asr-tokenizer=' + $tk) '--qwen3-asr-max-new-tokens=512' '--num-threads=2' $wav *> $log; $ec = $LASTEXITCODE; Pop-Location } catch { $err = $_.Exception.Message; $ec = -98; try { Pop-Location } catch {} } }",
+        "$txt = ''",
+        "try { if (Test-Path -LiteralPath $log) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($log, [Text.Encoding]::UTF8)) { if ($ln -match '^\\s*[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()) } }; $txt = $sb.ToString() } } catch {}",
+        "if (-not $txt) { try { foreach ($ln in [IO.File]::ReadAllLines($log, [Text.Encoding]::UTF8)) { $t=$ln.Trim(); if ($t -and $t -notmatch '=' -and $t -notmatch '^(Creating|Recognizer|Started|Reading)' -and $t -match '[\\u4e00-\\u9fff]') { $txt += $t } } } catch {} }",
+        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; try { if (Test-Path -LiteralPath $log) { $L=[IO.File]::ReadAllText($log, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; $tail=$L } } catch {}; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
       ].join('; ');
     },
 
     async _readWhisperResult() {
       try {
-        const out = String((await this.invokePowerShell("$p=Join-Path $env:TEMP 'fc-stt-whisper.txt'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) }")) || '');
+        const out = String((await this.invokePowerShell("$p=Join-Path $env:TEMP 'fc-stt-qwen.txt'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) }")) || '');
         return out.trim();
       } catch (e) { return ''; }
     },
@@ -8045,28 +8049,28 @@ exit 0
       if (this._whisperBusy) return;
       if (!this._whisperExe) { await this._checkWhisper(true); }
       if (!this._whisperExe) {
-        this.setStatus('仅 Whisper 模式：未检测到 whisper-cli.exe/模型，请放到 %LOCALAPPDATA%\\FC-STT\\whisper\\ 后重试。', 'error');
+        this.setStatus('仅 Qwen 模式：未检测到 sherpa-onnx-offline.exe / 模型，请放到 D:\\hhsp\\qwen 后重试。', 'error');
         return;
       }
       const token = this._runToken;
       this._whisperBusy = true;
-      this.setStatus('正在用 Whisper 精转写（整段，可能较慢）…', '');
+      this.setStatus('正在用 Qwen3-ASR 精转写（整段，可能较慢）…', '');
       try {
         await this.invokePowerShell(this._whisperRunScript(wav));
         const txt = await this._readWhisperResult();
         if (token !== this._runToken) return;
         if (txt && txt.indexOf('ERR:') === 0) {
-          this.setStatus('Whisper 转写失败：' + txt, 'error');
+          this.setStatus('Qwen 转写失败：' + txt, 'error');
         } else if (txt) {
           this.finalText = txt;
           this.interimText = '';
           this.render();
-          this.setStatus('Whisper 精转写完成（带标点）。', '');
+          this.setStatus('Qwen3-ASR 精转写完成（带标点）。', '');
         } else {
-          this.setStatus('Whisper 未返回文字（且无日志）。', 'error');
+          this.setStatus('Qwen 未返回文字（且无日志）。', 'error');
         }
       } catch (e) {
-        if (token === this._runToken) this.setStatus('Whisper 精转写失败：' + (e && e.message ? e.message : e), 'error');
+        if (token === this._runToken) this.setStatus('Qwen 精转写失败：' + (e && e.message ? e.message : e), 'error');
       } finally {
         if (token === this._runToken) this._whisperBusy = false;
       }
@@ -8080,8 +8084,8 @@ exit 0
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (this._whisperOnly) {
         const wav = this._voskWav;
-        if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在用 Whisper 转写已录部分…', '');
-        else this.setStatus('录音已结束，正在用 Whisper 转写…', '');
+        if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在用 Qwen3-ASR 转写已录部分…', '');
+        else this.setStatus('录音已结束，正在用 Qwen3-ASR 转写…', '');
         this.syncBtn();
         this.render();
         if (wav) this._refineWithWhisper(wav);
@@ -8166,9 +8170,9 @@ exit 0
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
       if (this._whisperOnly) {
-        let h = '【构建' + BUILD_TAG + '】正在录音，停止后将用 Whisper 转写（本模式不实时出字）。';
+        let h = '【构建' + BUILD_TAG + '】正在录音，停止后将用 Qwen3-ASR 转写（本模式不实时出字）。';
         if (this._voskHb) h += ' 已采集[' + this._voskHb + ']';
-        h += this._whisperExe ? ' Whisper=就绪' : ' Whisper=未安装（请放到 %LOCALAPPDATA%\\FC-STT\\whisper）';
+        h += this._whisperExe ? ' Qwen=就绪' : ' Qwen=未安装（请放到 D:\\hhsp\\qwen）';
         this.setStatus(h, '');
         return;
       }
@@ -8198,7 +8202,7 @@ exit 0
       if (this.targetDevice) hint += '（目标设备：' + this.targetDevice + '；切换结果：' + (this._devSwitch || '未执行') + '）';
       if (this._devAfterSwitch) hint += ' 切换后默认设备=' + this._devAfterSwitch;
       if (this._devList) hint += ' 系统录音设备=' + this._devList;
-      hint += ' Whisper=' + (this._whisperExe ? '就绪' : '未安装');
+      hint += ' Qwen=' + (this._whisperExe ? '就绪' : '未安装');
       hint += ' 请检查：①麦克风未静音；②Windows「默认录音设备」与所用麦一致（右键任务栏喇叭 → 声音设置 → 输入）；③设置 → 隐私 → 麦克风 → 允许桌面应用访问麦克风（开启）。';
       this.setStatus(hint, 'error');
       u.toast(hint, 'error', 9000);
