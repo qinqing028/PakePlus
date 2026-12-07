@@ -451,6 +451,9 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 .stt-spacer{flex:1}
 #btn-stt-toggle.recording{background:#b91c1c;border-color:#b91c1c;animation:stt-pulse 1.4s ease-in-out infinite}
 @keyframes stt-pulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.45)}50%{box-shadow:0 0 0 6px rgba(220,38,38,0)}}
+#btn-stt.recording{border-color:rgba(255,77,79,.6);background:rgba(255,77,79,.12);color:#fff}
+#btn-stt.recording .rec-dot{animation:stt-dot 1.1s ease-in-out infinite}
+@keyframes stt-dot{0%,100%{opacity:1}50%{opacity:.3}}
 
 /* ---------------- record / present ---------------- */
 .record-btn{padding:0 12px;gap:7px}
@@ -6528,7 +6531,18 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r36';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r39';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+
+  /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
+     源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
+  function fnv1a(s) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ('0000000' + h.toString(16)).slice(-8);
+  }
 
   const stt = FC.stt = {
     rec: null,
@@ -6562,6 +6576,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _whisperBusy: false,
     _whisperChecked: false,
     _whisperOnly: true,
+    _warmPromise: null,
+    _dllReady: false,
+    _namesCache: null,
+    _segQueue: [],
+    _segRunning: false,
+    _segDone: 0,
+    _segWaiters: [],
     _runToken: 0,
     _streamMode: false,
     _feedAc: null,
@@ -6708,12 +6729,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     /* 恢复被切换的默认录音设备：worker 把切换前的默认设备 id 落盘到 fc-stt-prevdev.txt，
        停止/异常退出时据此恢复，防止强杀绕过 worker 内的恢复逻辑导致默认设备被留在错误输入上。 */
     _restoreDevScript() {
+      const dll = this._cacheNames().dll;
       return `
 $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r36.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP '${dll}.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6918,7 +6940,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r36] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r37] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -6960,6 +6982,20 @@ public static class FcVosk {
   static FileStream _wav = null;
   static string _wavPath = "";
   static readonly object _wavLock = new object();
+
+  /* ---- 准实时断句：录到一句（检测到停顿）就落一个分段 WAV 并通知前端转写 ---- */
+  static readonly object _segLock = new object();
+  static MemoryStream _segBuf = null;
+  static readonly List<byte[]> _preBuf = new List<byte[]>();
+  static int _preBytes = 0;
+  static bool _segSpeech = false;
+  static int _segSilenceMs = 0;
+  static int _segSeq = 0;
+  const int SEG_THRESHOLD = 320;
+  const int SEG_SILENCE_MS = 650;
+  const int SEG_MIN_MS = 900;
+  const int SEG_MAX_MS = 8000;
+  const int SEG_PREROLL_MS = 300;
 
   [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool SetDllDirectory(string lpPathName);
@@ -7007,6 +7043,7 @@ public static class FcVosk {
     _stopping = false;
     _lastPartial = 0;
     _audioBytes = 0; _audioCbs = 0; _maxRet = 0;
+    if (RecordOnly) { CleanSegFiles(); }
     string modelDir = null;
     IntPtr model = IntPtr.Zero;
     if (RecordOnly) {
@@ -7084,6 +7121,7 @@ public static class FcVosk {
       return "fail";
     } finally {
       _stopping = true;
+      try { FlushSeg(); } catch {}
       try { PatchWav(); } catch {}
       try { if (_wav != null) { _wav.Flush(); _wav.Close(); _wav = null; } } catch {}
       if (hwi != IntPtr.Zero) {
@@ -7105,6 +7143,7 @@ public static class FcVosk {
     _stopping = false;
     _lastPartial = 0;
     _audioBytes = 0; _audioCbs = 0; _maxRet = 0;
+    if (RecordOnly) { CleanSegFiles(); }
     IntPtr model = IntPtr.Zero;
     if (RecordOnly) {
       Emit("DBG:vosk_record_only=1");
@@ -7159,6 +7198,7 @@ public static class FcVosk {
       Emit("ERR:[vosk] http运行异常: " + ex.Message);
     } finally {
       _stopping = true;
+      try { FlushSeg(); } catch {}
       try { l.Stop(); } catch {}
       if (_rec != IntPtr.Zero) {
         try {
@@ -7246,6 +7286,7 @@ public static class FcVosk {
       if (got > 0 && !_stopping) {
         _audioBytes += got; _audioCbs++;
         if (_wav != null) { try { lock (_wavLock) { _wav.Write(body, 0, got); } } catch {} }
+        FeedPcm(body, got);
         if (_rec != IntPtr.Zero) {
           GCHandle gh = GCHandle.Alloc(body, GCHandleType.Pinned);
           int r;
@@ -7287,6 +7328,7 @@ public static class FcVosk {
             byte[] tmp = new byte[n];
             Marshal.Copy(h.lpData, tmp, 0, n);
             lock (_wavLock) { _wav.Write(tmp, 0, n); }
+            FeedPcm(tmp, n);
           } catch {}
         }
         if (_rec != IntPtr.Zero) {
@@ -7337,6 +7379,103 @@ public static class FcVosk {
 
   static void WriteInt(byte[] b, int off, int v) {
     b[off]=(byte)(v & 0xff); b[off+1]=(byte)((v>>8)&0xff); b[off+2]=(byte)((v>>16)&0xff); b[off+3]=(byte)((v>>24)&0xff);
+  }
+
+  /* 新会话开始前清掉上一次的分段文件 */
+  static void CleanSegFiles() {
+    try {
+      foreach (string f in Directory.GetFiles(Path.GetTempPath(), "fc-stt-seg-*.wav")) {
+        try { File.Delete(f); } catch {}
+      }
+    } catch {}
+    _segSeq = 0;
+    ResetSeg();
+  }
+
+  static void ResetSeg() {
+    lock (_segLock) { ResetSegLocked(); }
+  }
+
+  static void ResetSegLocked() {
+    _segBuf = new MemoryStream();
+    _preBuf.Clear(); _preBytes = 0;
+    _segSpeech = false; _segSilenceMs = 0;
+  }
+
+  static int ChunkRms(byte[] buf, int len) {
+    long sum = 0; int cnt = 0;
+    for (int i = 0; i + 1 < len; i += 2) {
+      int v = (short)(buf[i] | (buf[i+1] << 8));
+      sum += (long)v * v; cnt++;
+    }
+    if (cnt == 0) return 0;
+    return (int)Math.Sqrt((double)sum / cnt);
+  }
+
+  /* 把采集到的 PCM 累积成句：检测到语音后开始收集，停顿超过阈值或单句过长就落盘。
+     仅 RecordOnly（纯 Qwen 模式）生效；Vosk 实时识别仍走原来的逻辑。 */
+  static void FeedPcm(byte[] buf, int len) {
+    if (!RecordOnly || len <= 0) return;
+    lock (_segLock) {
+      if (_segBuf == null) _segBuf = new MemoryStream();
+      int rms = ChunkRms(buf, len);
+      int ms = len / 32;
+      if (rms >= SEG_THRESHOLD) {
+        if (!_segSpeech) {
+          _segSpeech = true;
+          for (int i = 0; i < _preBuf.Count; i++) { byte[] pb = _preBuf[i]; _segBuf.Write(pb, 0, pb.Length); }
+          _preBuf.Clear(); _preBytes = 0;
+        }
+        _segSilenceMs = 0;
+        _segBuf.Write(buf, 0, len);
+      } else if (_segSpeech) {
+        _segBuf.Write(buf, 0, len);
+        _segSilenceMs += ms;
+      } else {
+        byte[] copy = new byte[len];
+        Array.Copy(buf, copy, len);
+        _preBuf.Add(copy); _preBytes += len;
+        while (_preBytes > SEG_PREROLL_MS * 32 && _preBuf.Count > 0) {
+          _preBytes -= _preBuf[0].Length;
+          _preBuf.RemoveAt(0);
+        }
+        return;
+      }
+      int totalMs = (int)(_segBuf.Length / 32);
+      if (_segSpeech && ((_segSilenceMs >= SEG_SILENCE_MS && totalMs >= SEG_MIN_MS) || totalMs >= SEG_MAX_MS)) {
+        WriteSeg();
+      }
+    }
+  }
+
+  static void WriteSeg() {
+    // 调用方已持有 _segLock
+    if (_segBuf == null || _segBuf.Length < SEG_MIN_MS * 32) { ResetSegLocked(); return; }
+    byte[] data = _segBuf.ToArray();
+    string path = Path.Combine(Path.GetTempPath(), "fc-stt-seg-" + (++_segSeq) + ".wav");
+    try {
+      byte[] h = new byte[44];
+      h[0]=(byte)82; h[1]=(byte)73; h[2]=(byte)70; h[3]=(byte)70;
+      WriteInt(h,4,(int)(36+data.Length));
+      h[8]=(byte)87; h[9]=(byte)65; h[10]=(byte)86; h[11]=(byte)69;
+      h[12]=(byte)102; h[13]=(byte)109; h[14]=(byte)116; h[15]=(byte)32;
+      WriteInt(h,16,16); h[20]=1; h[22]=1;
+      WriteInt(h,24,16000); WriteInt(h,28,32000); h[32]=2; h[34]=16;
+      h[36]=(byte)100; h[37]=(byte)97; h[38]=(byte)116; h[39]=(byte)97;
+      WriteInt(h,40,data.Length);
+      using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read)) {
+        fs.Write(h, 0, 44); fs.Write(data, 0, data.Length); fs.Flush();
+      }
+      Emit("SEG:" + path + "|" + (data.Length / 32));
+    } catch {}
+    ResetSegLocked();
+  }
+
+  static void FlushSeg() {
+    lock (_segLock) {
+      if (_segBuf != null && _segSpeech && _segBuf.Length >= SEG_MIN_MS * 32) WriteSeg();
+      else ResetSegLocked();
+    }
   }
 
   static string FindModel(string dir) {
@@ -7400,6 +7539,59 @@ public static class FcVosk {
 }`;
     },
 
+    /* 编译缓存文件名：只由 C# 源码内容决定。源码不变则复用已编译 DLL，
+       跨版本（r37→r38…）不再重复编译，显著加快“开始转写”的启动。 */
+    _cacheNames() {
+      if (!this._namesCache) {
+        const m = 'fc-stt-' + fnv1a(this._csharpSource());
+        const v = 'fc-stt-vosk-' + fnv1a(this._voskCsharpSource());
+        this._namesCache = { dll: m, voskDll: v };
+      }
+      return this._namesCache;
+    },
+
+    /* 预热脚本：在应用空闲时先把录音用 C# 组件编译好（只编译一次）。
+       这样用户点“开始转写”时无需再等 csc 编译，录音能立即开始。 */
+    _warmupScript() {
+      const vcs = this._voskCsharpSource();
+      const nm = this._cacheNames();
+      return `
+$ErrorActionPreference = 'SilentlyContinue'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$vDll = Join-Path $env:TEMP '${nm.voskDll}.dll'
+if (-not (Test-Path -LiteralPath $vDll)) {
+  $vCs = Join-Path $env:TEMP '${nm.voskDll}.cs'
+  $vSrc = @'
+${vcs}
+'@
+  [System.IO.File]::WriteAllText($vCs, $vSrc, $utf8)
+  $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
+  if (-not (Test-Path -LiteralPath $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }
+  if (Test-Path -LiteralPath $csc) {
+    $a = @('/nologo','/target:library','/platform:anycpu',('/out:' + $vDll), $vCs)
+    $q = @(); foreach ($x in $a) { $q += ('"' + $x + '"') }
+    $o = Join-Path $env:TEMP 'fc-stt-warm-out.txt'
+    $e = Join-Path $env:TEMP 'fc-stt-warm-err.txt'
+    $p = Start-Process -FilePath $csc -ArgumentList ($q -join ' ') -NoNewWindow -Wait -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+    if ($p.ExitCode -ne 0) { Remove-Item -LiteralPath $vDll -Force }
+  }
+}
+if (Test-Path -LiteralPath $vDll) { 'OK' } else { 'NO' }
+`;
+    },
+
+    _warmup() {
+      if (this._warmPromise) return this._warmPromise;
+      this._warmPromise = (async () => {
+        try {
+          const out = String((await this.invokePowerShell(this._warmupScript())) || '').trim();
+          this._dllReady = (out.split(/\r?\n/).filter(Boolean).pop() || '') === 'OK';
+        } catch (e) { this._dllReady = false; }
+        try { await this._checkWhisper(true); } catch (e) {}
+      })();
+      return this._warmPromise;
+    },
+
     /* 长驻识别进程脚本：
        - 启动时自清理（杀上一轮孤儿进程、清空输出文件）→ 省去前端额外一次 PS 调用，启动更快
        - 现代引擎失败过则写标记文件，下次直接跳过，避免重复 csc 编译拖慢启动
@@ -7409,6 +7601,7 @@ public static class FcVosk {
     _workerScript(devB64, streamPort) {
       const cs = this._csharpSource();
       const vcs = this._voskCsharpSource();
+      const nm = this._cacheNames();
       const sp = (streamPort ? String(streamPort) : '0');
       const d = devB64 || '';
       return `
@@ -7416,8 +7609,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r36.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r36.dll'
+$failFlag    = Join-Path $env:TEMP '${nm.dll}-failed.flag'
+$script:dllPath = Join-Path $env:TEMP '${nm.dll}.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7483,7 +7676,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r36.cs'
+      $csPath = Join-Path $env:TEMP '${nm.dll}.cs'
       $src = @'
 ${cs}
 '@
@@ -7548,7 +7741,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r36] ' + $_.Exception.Message)
+    emit ('ERR:[stt] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7575,9 +7768,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($recordOnly -or $voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r36.dll'
+    $vDll = Join-Path $env:TEMP '${nm.voskDll}.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r36.cs'
+      $vCs = Join-Path $env:TEMP '${nm.voskDll}.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7910,6 +8103,8 @@ exit 0
       this._voskModel = '';
       this._whisperBusy = false;
       this._runToken = (this._runToken || 0) + 1;
+      const rid = this._runToken;
+      this._segDone = 0;
       this._streamMode = false;
       this._stopStreamFeed();
       this._devList = '';
@@ -7936,7 +8131,16 @@ exit 0
       this.syncBtn();
       // 注意：不再先单独调用 _resetScript()——worker 启动时会自清理孤儿进程与文件，
       // 省去一次 PowerShell 冷启动，显著加快“开始转写”的响应速度。
-      this.setStatus('正在录音，停止后用 Qwen3-ASR 转写… （构建' + BUILD_TAG + '）', 'ok');
+      // 先确保录音组件已编译好：首次使用需编译 C#（十余秒），应用启动时已后台预热，
+      // 正常情况下这里无需等待；若用户启动后立刻点击，则如实提示并等待，避免状态显示
+      // “正在录音”但实际还没开始采音，导致开头的话丢失。
+      if (!this._dllReady) {
+        this.setStatus('正在准备离线录音组件（首次启动需编译，约十余秒；之后会立即开始）…', '');
+        try { await this._warmup(); } catch (e) {}
+        if (rid !== this._runToken || !this.listening) return;
+        this._startTs = Date.now();
+      }
+      this.setStatus('正在录音：说完一句停顿约半秒即自动出字… （构建' + BUILD_TAG + '）', 'ok');
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
       // 若正在录像：复用录像那一路 MediaStream，令浏览器把音频实时 POST 给 Vosk 进程，
@@ -7947,13 +8151,18 @@ exit 0
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
       this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()), streamPort)).then(
         async () => {
+          // 旧会话的回调不能干扰新会话（否则连点两次会互相踩状态，表现为“无法重新开始”）
+          if (rid !== this._runToken) return;
           // worker 正常退出前，把最后几行诊断（含 ERR 真因）读完再收尾
           await this._flushRead();
+          if (rid !== this._runToken) return;
           if (this.listening) this._handleWorkerExit();
         },
         async (err) => {
+          if (rid !== this._runToken) return;
           const decoded = this._clixmlToText((err && err.message != null) ? String(err.message) : String(err));
           await this._flushRead();
+          if (rid !== this._runToken) return;
           // _flushRead 若读到 worker 写入的 ERR:，_onFatal 已把 listening 置 false 并显示真因，
           // 此时不再覆盖状态；否则用解码后的错误兜底。
           if (this.listening) this._handleWorkerExit(decoded || '离线识别进程未能启动');
@@ -7988,7 +8197,8 @@ exit 0
         "$exe=''; $mdir=''",
         "foreach ($d in $dirs) { if (-not $d) { continue }",
         "  if (-not $exe) { $p=Join-Path $d 'sherpa-onnx-offline.exe'; if (Test-Path -LiteralPath $p) { $exe=$p } }",
-        "  if (-not $exe) { try { $e=Get-ChildItem -LiteralPath $d -Recurse -Filter 'sherpa-onnx-offline.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($e) { $exe=$e.FullName } } catch {} }",
+        "  if (-not $exe) { try { $subs=@(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Select-Object -First 20); foreach ($s in $subs) { $p=Join-Path $s.FullName 'sherpa-onnx-offline.exe'; if (Test-Path -LiteralPath $p) { $exe=$p; break } } } catch {} }",
+        "  if (-not $exe) { try { $subs=@(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'sherpa|bin|runtime|Release' } | Select-Object -First 8); foreach ($s in $subs) { $deep=@(Get-ChildItem -LiteralPath $s.FullName -Directory -ErrorAction SilentlyContinue | Select-Object -First 16); foreach ($ss in $deep) { $p=Join-Path $ss.FullName 'sherpa-onnx-offline.exe'; if (Test-Path -LiteralPath $p) { $exe=$p; break } }; if ($exe) { break } } } catch {} }",
         "  if (-not $mdir) { try { if ((Test-Path -LiteralPath (Join-Path $d 'encoder.int8.onnx')) -and (Test-Path -LiteralPath (Join-Path $d 'conv_frontend.onnx')) -and (Test-Path -LiteralPath (Join-Path $d 'decoder.int8.onnx'))) { $mdir=$d } } catch {} }",
         "  if (-not $mdir) { try { $sub=Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'encoder.int8.onnx') } | Select-Object -First 1; if ($sub) { $mdir=$sub.FullName } } catch {} }",
         "}",
@@ -8009,10 +8219,12 @@ exit 0
       } catch (e) {}
     },
 
-    _whisperRunScript(wav) {
+    _whisperRunScript(wav, segMode) {
       const q = (s) => "'" + String(s == null ? '' : s).replace(/'/g, "''") + "'";
-      return [
-        "$wav = " + q(wav),
+      const wavs = Array.isArray(wav) ? wav : [wav];
+      const lines = [
+        "$wav = " + q(wavs[0]),
+        "$wavs = " + (wavs.length > 1 ? '@(' + wavs.map(q).join(',') + ')' : q(wavs[0])),
         "$exe = " + q(this._whisperExe),
         "$mdir = " + q(this._whisperModel),
         "$res = Join-Path $env:TEMP 'fc-stt-qwen.txt'",
@@ -8025,18 +8237,24 @@ exit 0
         "try { $len = (Get-Item -LiteralPath $wav).Length; if ($len -ge 44) { $dl = [int]($len - 44); $h = New-Object byte[] 44; $h[0]=0x52;$h[1]=0x49;$h[2]=0x46;$h[3]=0x46; [Array]::Copy([BitConverter]::GetBytes([int](36+$dl)),0,$h,4,4); $h[8]=0x57;$h[9]=0x41;$h[10]=0x56;$h[11]=0x45; $h[12]=0x66;$h[13]=0x6d;$h[14]=0x74;$h[15]=0x20; [Array]::Copy([BitConverter]::GetBytes([int]16),0,$h,16,4); $h[20]=1;$h[22]=1; [Array]::Copy([BitConverter]::GetBytes([int]16000),0,$h,24,4); [Array]::Copy([BitConverter]::GetBytes([int]32000),0,$h,28,4); $h[32]=2;$h[34]=16; $h[36]=0x64;$h[37]=0x61;$h[38]=0x74;$h[39]=0x61; [Array]::Copy([BitConverter]::GetBytes([int]$dl),0,$h,40,4); $fs=[IO.File]::Open($wav,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite); $fs.Position=0; $fs.Write($h,0,44); $fs.Flush(); $fs.Close() } } catch {}",
         "$ec = -99",
         "$err = ''",
+        "$seg = " + (segMode ? '$true' : '$false'),
         "$cf = Join-Path $mdir 'conv_frontend.onnx'",
         "$en = Join-Path $mdir 'encoder.int8.onnx'",
         "$de = Join-Path $mdir 'decoder.int8.onnx'",
         "$tk = Join-Path $mdir 'tokenizer'",
-        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { $qa = @(('--qwen3-asr-conv-frontend=' + $cf), ('--qwen3-asr-encoder=' + $en), ('--qwen3-asr-decoder=' + $de), ('--qwen3-asr-tokenizer=' + $tk), '--qwen3-asr-max-new-tokens=512', '--num-threads=4', $wav); $p = Start-Process -FilePath $exe -ArgumentList $qa -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $errf; $ec = $p.ExitCode } catch { $err = $_.Exception.Message; $ec = -98 } }",
+        (segMode
+          ? "$nth = [int][Math]::Floor([Math]::Max(1, [Environment]::ProcessorCount / 2)); if ($nth -lt 1) { $nth = 1 }"
+          : "$nth = [int][Math]::Floor([Math]::Max(1, [Environment]::ProcessorCount * 2 / 3)); if ($nth -ge [Environment]::ProcessorCount) { $nth = [Environment]::ProcessorCount - 1 }; if ($nth -lt 1) { $nth = 1 }"),
+        "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } elseif ((New-Object IO.FileInfo($wav)).Length -lt 32044) { $ec = -97; $err = '录音不足 1 秒（实际约 ' + [int]((New-Object IO.FileInfo($wav)).Length / 32000) + ' 秒），已跳过转写' } else { try { $qa = @(('--qwen3-asr-conv-frontend=' + $cf), ('--qwen3-asr-encoder=' + $en), ('--qwen3-asr-decoder=' + $de), ('--qwen3-asr-tokenizer=' + $tk), '--qwen3-asr-max-new-tokens=512', ('--num-threads=' + $nth)); $qa += $wavs; $p = Start-Process -FilePath $exe -ArgumentList $qa -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $errf; if ($seg) { try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {} }; $p.WaitForExit(); $ec = $p.ExitCode } catch { $err = $_.Exception.Message; $ec = -98 } }",
         "$txt = ''",
         "try { if (Test-Path -LiteralPath $out) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)) { $t = $ln.Trim(); if (-not $t) { continue }; if ($t -match '\\.wav:\\s*(.*)$') { $t = $matches[1].Trim() }; if (-not $t) { continue }; if ($t.StartsWith('{')) { $ok=$false; try { $o = $t | ConvertFrom-Json; if ($o.text) { [void]$sb.Append(([string]$o.text).Trim()) }; $ok=$true } catch {}; if ($ok) { continue } }; if ($t -match '^[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()); continue }; if ($t -match '=') { continue }; if ($t -match '^(Creating|Recognizer|Started|Reading|VadModelConfig|OfflineRecognizerConfig)') { continue }; if ($t -match '[\\u4e00-\\u9fff]') { [void]$sb.Append($t) } }; $txt = $sb.ToString() } } catch {}",
-        "$peak=0; $rms=0; try { $b=[IO.File]::ReadAllBytes($wav); $n=$b.Length; $sum=0.0; $cnt=0; for ($i=44; $i+1 -lt $n; $i+=16) { $v=[int][BitConverter]::ToInt16($b,$i); if ($v -lt 0) { $v = -$v }; if ($v -gt $peak) { $peak=$v }; $sum += [double]$v*$v; $cnt++ }; if ($cnt -gt 0) { $rms=[int][Math]::Sqrt($sum/$cnt) } } catch {}",
-        "$lvl = 'LEVEL|peak=' + $peak + ';rms=' + $rms + [char]10",
+        "$dur=0; $peak=0; $rms=0; try { $b=[IO.File]::ReadAllBytes($wav); $n=$b.Length; $dur=[int][Math]::Max(0, ($n - 44) / 32000); $sum=0.0; $cnt=0; for ($i=44; $i+1 -lt $n; $i+=16) { $v=[int][BitConverter]::ToInt16($b,$i); if ($v -lt 0) { $v = -$v }; if ($v -gt $peak) { $peak=$v }; $sum += [double]$v*$v; $cnt++ }; if ($cnt -gt 0) { $rms=[int][Math]::Sqrt($sum/$cnt) } } catch {}",
+        "$lvl = 'LEVEL|peak=' + $peak + ';rms=' + $rms + ';threads=' + $nth + ';sec=' + $dur + [char]10",
         "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $lvl + $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; foreach ($lf in @($errf, $out)) { try { if (Test-Path -LiteralPath $lf) { $L=[IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; if ($L.Trim()) { $tail += '[' + (Split-Path -Leaf $lf) + '] ' + $L } } } catch {} }; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $lvl + $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
-      ].join('; ');
+      ];
+      if (segMode) lines.splice(lines.length - 1, 0, "try { Remove-Item -LiteralPath $wavs -Force -ErrorAction SilentlyContinue } catch {}");
+      return lines.join('; ');
     },
 
     async _readWhisperResult() {
@@ -8044,6 +8262,70 @@ exit 0
         const out = String((await this.invokePowerShell("$p=Join-Path $env:TEMP 'fc-stt-qwen.txt'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) }")) || '');
         return out.trim();
       } catch (e) { return ''; }
+    },
+
+    /* ---- 准实时：C# 每检测到一句停顿就落一个分段 WAV，这里串行转写并追加文字 ---- */
+    _enqueueSegment(path, durMs) {
+      if (!path) return;
+      this._segQueue.push({ path, dur: durMs || 0, token: this._runToken });
+      this._drainSegments();
+    },
+
+    _drainSegments() {
+      if (this._segRunning) return;
+      this._segRunning = true;
+      (async () => {
+        try {
+          while (this._segQueue.length) {
+            if (!this._whisperExe) { try { await this._checkWhisper(true); } catch (e) {} }
+            if (!this._whisperExe) { this._segQueue.length = 0; break; }
+            const batch = [];
+            while (this._segQueue.length && batch.length < 3) {
+              const job = this._segQueue.shift();
+              if (job.token === this._runToken) batch.push(job.path);
+            }
+            if (!batch.length) continue;
+            const segToken = this._runToken;
+            try {
+              await this.invokePowerShell(this._whisperRunScript(batch, true));
+              const raw = await this._readWhisperResult();
+              if (segToken !== this._runToken) continue;
+              let txt = raw;
+              if (txt.indexOf('LEVEL|') === 0) {
+                const nl = txt.indexOf('\n');
+                txt = nl >= 0 ? txt.slice(nl + 1) : '';
+              }
+              if (txt && txt.indexOf('ERR:') !== 0 && txt.trim()) {
+                const t = txt.trim();
+                if (this.finalText && !/[。！？.!?\n]$/.test(this.finalText)) this.finalText += '。';
+                this.finalText += t;
+                this.interimText = '';
+                this.segments.push({ text: t, t: this._startTs ? (Date.now() - this._startTs) / 1000 : 0 });
+                this._segDone++;
+                this.render();
+                if (this.listening) this.setStatus('正在聆听…（已实时转写 ' + this._segDone + ' 句）', 'ok');
+              }
+            } catch (e) {}
+          }
+        } finally {
+          this._segRunning = false;
+          if (this._segQueue.length) {
+            this._drainSegments();
+          } else {
+            const ws = this._segWaiters;
+            this._segWaiters = [];
+            ws.forEach(fn => { try { fn(); } catch (e) {} });
+          }
+        }
+      })();
+    },
+
+    _waitSegIdle() {
+      if (!this._segRunning && !this._segQueue.length) return Promise.resolve();
+      return new Promise(res => {
+        this._segWaiters.push(res);
+        if (!this._segRunning && this._segQueue.length) this._drainSegments();
+      });
     },
 
     async _refineWithWhisper(wav) {
@@ -8054,28 +8336,55 @@ exit 0
         return;
       }
       const token = this._runToken;
+      // 整段精转写会覆盖实时结果，未处理的分段直接丢弃；只等在跑的这一批结束，
+      // 避免两者共用临时结果文件。
+      this._segQueue.length = 0;
+      if (this._segRunning) await this._waitSegIdle();
+      if (token !== this._runToken) return;
       this._whisperBusy = true;
       this.setStatus('正在用 Qwen3-ASR 精转写（整段，可能较慢）…', '');
       try {
         await this.invokePowerShell(this._whisperRunScript(wav));
         const raw = await this._readWhisperResult();
         if (token !== this._runToken) return;
-        let txt = raw, lvl = '';
+        let txt = raw, lv = null;
         if (txt.indexOf('LEVEL|') === 0) {
           const nl = txt.indexOf('\n');
-          lvl = (nl >= 0 ? txt.slice(0, nl) : txt).replace('LEVEL|', '');
+          const line = (nl >= 0 ? txt.slice(0, nl) : txt).replace('LEVEL|', '');
           txt = nl >= 0 ? txt.slice(nl + 1) : '';
-          lvl = ' [录音电平 ' + lvl + ']';
+          lv = {};
+          line.split(';').forEach(kv => {
+            const i = kv.indexOf('=');
+            if (i > 0) lv[kv.slice(0, i)] = kv.slice(i + 1);
+          });
         }
+        const lvlText = lv
+          ? '（录音 ' + (lv.sec || '?') + ' 秒，峰值 ' + (lv.peak || '0') + '，RMS ' + (lv.rms || '0') + '，线程 ' + (lv.threads || '?') + '）'
+          : '';
+        const quiet = !!(lv && (parseInt(lv.peak, 10) < 300 || parseInt(lv.rms, 10) < 30));
         if (txt && txt.indexOf('ERR:') === 0) {
-          this.setStatus('Qwen 转写失败：' + txt + lvl, 'error');
+          // 把完整日志留在控制台，界面只显示可读结论，避免一屏 sherpa 原始配置把状态栏刷爆
+          const body = txt.replace(/^ERR:\s*/, '');
+          const cut = body.indexOf('；日志末尾:');
+          const head = (cut >= 0 ? body.slice(0, cut) : body).trim();
+          const tail = cut >= 0 ? body.slice(cut + '；日志末尾:'.length).trim() : '';
+          try { console.error('[stt] Qwen 转写失败：' + head + (tail ? '\n' + tail : '')); } catch (e) {}
+          let hint;
+          if (/未找到/.test(head)) hint = '请确认 sherpa-onnx-offline.exe 与模型仍在 D:\\hhsp\\qwen。';
+          else if (/录音不足/.test(head)) hint = '录音还没真正开始（或几乎没录到声音），请稍候片刻、对着麦克风连续说一句后重试。';
+          else if (quiet) hint = '录音几乎没有麦克风声音，请检查麦克风是否静音、默认录音设备是否正确后重试。';
+          else hint = '可能是录音太短或语音不清晰，请靠近麦克风连续说一句后重试。';
+          const brief = head.length > 120 ? head.slice(0, 120) + '…' : head;
+          this.setStatus('Qwen 未转出文字' + lvlText + '：' + brief + '。' + hint, 'error');
         } else if (txt && txt.trim()) {
           this.finalText = txt.trim();
           this.interimText = '';
           this.render();
-          this.setStatus('Qwen3-ASR 精转写完成（带标点）。' + lvl, '');
+          this.setStatus('Qwen3-ASR 精转写完成（带标点）' + lvlText + '。', '');
         } else {
-          this.setStatus('Qwen 未返回文字（且无日志）。' + lvl, 'error');
+          this.setStatus('Qwen 未返回文字' + lvlText + '。' + (quiet
+            ? '录音几乎没有麦克风声音，请检查麦克风是否静音、默认录音设备是否正确。'
+            : '请重试，或检查模型文件是否完整。'), 'error');
         }
       } catch (e) {
         if (token === this._runToken) this.setStatus('Qwen 精转写失败：' + (e && e.message ? e.message : e), 'error');
@@ -8132,6 +8441,14 @@ exit 0
         if (ln.indexOf('ENG:') === 0) { this._onEngine(ln.slice(4)); continue; }
         if (ln.indexOf('ERR:') === 0) { this._onFatal(ln.slice(4)); continue; }
         if (ln.indexOf('DBG:') === 0) { this._onDiag(ln.slice(4)); continue; }
+        if (ln.indexOf('SEG:') === 0) {
+          const raw = ln.slice(4);
+          const bar = raw.lastIndexOf('|');
+          const p = bar > 0 ? raw.slice(0, bar) : raw;
+          const d = bar > 0 ? parseInt(raw.slice(bar + 1), 10) : 0;
+          this._enqueueSegment(p, d);
+          continue;
+        }
         if (ln.indexOf('TXT:') === 0) {
           const t = ln.slice(4).trim();
           if (t) {
@@ -8226,7 +8543,7 @@ exit 0
     _onEngine(name) {
       this._engineActive = name;
       const labels = {
-        whisper: 'Qwen3-ASR 离线神经识别（离线）',
+        whisper: 'Qwen3-ASR 实时断句（离线）',
         vosk: 'Vosk 离线神经识别（离线）',
         modern: 'Windows 现代语音识别（离线）',
         legacy: 'Windows 本地连续识别（离线 · SAPI）'
@@ -8425,10 +8742,13 @@ exit 0
       try { await this.invokePowerShell(this._stopScript()); } catch (e) {}
       try { await this._flushRead(); } catch (e) {}
       try { if (this._workerPromise) await this._workerPromise; } catch (e) {}
+      // worker 退出时会补写最后一句分段，这里再读一次，确保不丢
+      try { await this._flushRead(); } catch (e) {}
       const wavPath = this._voskWav;
       this._workerPromise = null;
       this._engineActive = null;
-      this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
+      if (this._segRunning || this._segQueue.length) this.setStatus('正在整理最后一句…', '');
+      else this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
       this.syncBtn();
       this.render();
       if (wavPath) this._refineWithWhisper(wavPath);
@@ -8467,7 +8787,19 @@ exit 0
           : '<svg><use href="#i-mic"/></svg>开始转写';
       }
       const top = $('btn-stt');
-      if (top) top.classList.toggle('active', this.listening);
+      if (top) {
+        top.classList.toggle('active', this.listening);
+        top.classList.toggle('recording', this.listening);
+        // 与录像按钮一致：转写进行中时在顶栏按钮上显示红点，切到后台也能一眼看到
+        let dot = top.querySelector('.rec-dot');
+        if (this.listening && !dot) {
+          dot = document.createElement('span');
+          dot.className = 'rec-dot';
+          top.insertBefore(dot, top.firstChild);
+        } else if (!this.listening && dot) {
+          dot.remove();
+        }
+      }
     },
 
     render() {
@@ -8500,6 +8832,9 @@ exit 0
       this.render();
       this.waitReady().then(ready => {
         if (ready) {
+          // 启动后立即后台预热：编译录音组件 + 检测 Qwen，避免首次点击“开始转写”时
+          // 才开始编译（约十余秒），期间录不到话。
+          this._warmup();
           this.setStatus('已就绪：使用 Windows 离线语音识别（不联网）。点击「开始转写」后实时显示。', '');
         } else if (SR) {
           this.setStatus('当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。', '');
