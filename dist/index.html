@@ -6528,7 +6528,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r35';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r36';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   const stt = FC.stt = {
     rec: null,
@@ -6713,7 +6713,7 @@ $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
 if (Test-Path -LiteralPath $prevf) {
   $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
   if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r35.dll') } catch {}
+    try { Add-Type -Path (Join-Path $env:TEMP 'fc-stt-r36.dll') } catch {}
     try { [FcAudio]::RestoreDefault($prev) } catch {}
   }
   Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
@@ -6918,7 +6918,7 @@ try {
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '          if (!gaveUp) return "ok";',
         '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r35] " + Unwrap(ex) + "\\n", enc); } catch {}',
+        '          try { File.AppendAllText(outFile, "ERR:[r36] " + Unwrap(ex) + "\\n", enc); } catch {}',
         '          if (rec != null) { try { rec.Dispose(); } catch {} }',
         '        }',
         '      }',
@@ -7416,8 +7416,8 @@ $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r35.flag'
-$script:dllPath = Join-Path $env:TEMP 'fc-stt-r35.dll'
+$failFlag    = Join-Path $env:TEMP 'fc-stt-modern-failed-r36.flag'
+$script:dllPath = Join-Path $env:TEMP 'fc-stt-r36.dll'
 $devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
@@ -7483,7 +7483,7 @@ if ($useModern) {
   try {
     $dll = $script:dllPath
     if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP 'fc-stt-r35.cs'
+      $csPath = Join-Path $env:TEMP 'fc-stt-r36.cs'
       $src = @'
 ${cs}
 '@
@@ -7548,7 +7548,7 @@ ${cs}
     $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
     if ($res -eq 'ok') { exit 0 }
   } catch {
-    emit ('ERR:[r35] ' + $_.Exception.Message)
+    emit ('ERR:[r36] ' + $_.Exception.Message)
     try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
   }
 }
@@ -7575,9 +7575,9 @@ if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
 emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
 if ($recordOnly -or $voskDir) {
   try {
-    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r35.dll'
+    $vDll = Join-Path $env:TEMP 'fc-stt-vosk-r36.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
-      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r35.cs'
+      $vCs = Join-Path $env:TEMP 'fc-stt-vosk-r36.cs'
       $vSrc = @'
 ${vcs}
 '@
@@ -7936,7 +7936,7 @@ exit 0
       this.syncBtn();
       // 注意：不再先单独调用 _resetScript()——worker 启动时会自清理孤儿进程与文件，
       // 省去一次 PowerShell 冷启动，显著加快“开始转写”的响应速度。
-      this.setStatus('正在录音，停止后用 Whisper 转写… （构建' + BUILD_TAG + '）', 'ok');
+      this.setStatus('正在录音，停止后用 Qwen3-ASR 转写… （构建' + BUILD_TAG + '）', 'ok');
       // 把录像选中的设备名（base64，避免中文/引号转义问题）传给 worker，
       // worker 会临时把 Windows 默认录音设备切到该设备，使识别与录像用同一个麦。
       // 若正在录像：复用录像那一路 MediaStream，令浏览器把音频实时 POST 给 Vosk 进程，
@@ -8031,8 +8031,10 @@ exit 0
         "$tk = Join-Path $mdir 'tokenizer'",
         "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } else { try { $qa = @(('--qwen3-asr-conv-frontend=' + $cf), ('--qwen3-asr-encoder=' + $en), ('--qwen3-asr-decoder=' + $de), ('--qwen3-asr-tokenizer=' + $tk), '--qwen3-asr-max-new-tokens=512', '--num-threads=4', $wav); $p = Start-Process -FilePath $exe -ArgumentList $qa -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $errf; $ec = $p.ExitCode } catch { $err = $_.Exception.Message; $ec = -98 } }",
         "$txt = ''",
-        "try { if (Test-Path -LiteralPath $out) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)) { $t = $ln.Trim(); if (-not $t) { continue }; if ($t -match '\\.wav:\\s*(.*)$') { $t = $matches[1].Trim() }; if (-not $t) { continue }; if ($t -match '^[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()); continue }; if ($t -match '=') { continue }; if ($t -match '^(Creating|Recognizer|Started|Reading|VadModelConfig|OfflineRecognizerConfig)') { continue }; if ($t -match '[\\u4e00-\\u9fff]') { [void]$sb.Append($t) } }; $txt = $sb.ToString() } } catch {}",
-        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; foreach ($lf in @($errf, $out)) { try { if (Test-Path -LiteralPath $lf) { $L=[IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; if ($L.Trim()) { $tail += '[' + (Split-Path -Leaf $lf) + '] ' + $L } } } catch {} }; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $m, (New-Object Text.UTF8Encoding($false))) }",
+        "try { if (Test-Path -LiteralPath $out) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)) { $t = $ln.Trim(); if (-not $t) { continue }; if ($t -match '\\.wav:\\s*(.*)$') { $t = $matches[1].Trim() }; if (-not $t) { continue }; if ($t.StartsWith('{')) { $ok=$false; try { $o = $t | ConvertFrom-Json; if ($o.text) { [void]$sb.Append(([string]$o.text).Trim()) }; $ok=$true } catch {}; if ($ok) { continue } }; if ($t -match '^[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()); continue }; if ($t -match '=') { continue }; if ($t -match '^(Creating|Recognizer|Started|Reading|VadModelConfig|OfflineRecognizerConfig)') { continue }; if ($t -match '[\\u4e00-\\u9fff]') { [void]$sb.Append($t) } }; $txt = $sb.ToString() } } catch {}",
+        "$peak=0; $rms=0; try { $b=[IO.File]::ReadAllBytes($wav); $n=$b.Length; $sum=0.0; $cnt=0; for ($i=44; $i+1 -lt $n; $i+=16) { $v=[int][BitConverter]::ToInt16($b,$i); if ($v -lt 0) { $v = -$v }; if ($v -gt $peak) { $peak=$v }; $sum += [double]$v*$v; $cnt++ }; if ($cnt -gt 0) { $rms=[int][Math]::Sqrt($sum/$cnt) } } catch {}",
+        "$lvl = 'LEVEL|peak=' + $peak + ';rms=' + $rms + [char]10",
+        "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $lvl + $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; foreach ($lf in @($errf, $out)) { try { if (Test-Path -LiteralPath $lf) { $L=[IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; if ($L.Trim()) { $tail += '[' + (Split-Path -Leaf $lf) + '] ' + $L } } } catch {} }; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $lvl + $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
       ].join('; ');
     },
@@ -8056,17 +8058,24 @@ exit 0
       this.setStatus('正在用 Qwen3-ASR 精转写（整段，可能较慢）…', '');
       try {
         await this.invokePowerShell(this._whisperRunScript(wav));
-        const txt = await this._readWhisperResult();
+        const raw = await this._readWhisperResult();
         if (token !== this._runToken) return;
+        let txt = raw, lvl = '';
+        if (txt.indexOf('LEVEL|') === 0) {
+          const nl = txt.indexOf('\n');
+          lvl = (nl >= 0 ? txt.slice(0, nl) : txt).replace('LEVEL|', '');
+          txt = nl >= 0 ? txt.slice(nl + 1) : '';
+          lvl = ' [录音电平 ' + lvl + ']';
+        }
         if (txt && txt.indexOf('ERR:') === 0) {
-          this.setStatus('Qwen 转写失败：' + txt, 'error');
-        } else if (txt) {
-          this.finalText = txt;
+          this.setStatus('Qwen 转写失败：' + txt + lvl, 'error');
+        } else if (txt && txt.trim()) {
+          this.finalText = txt.trim();
           this.interimText = '';
           this.render();
-          this.setStatus('Qwen3-ASR 精转写完成（带标点）。', '');
+          this.setStatus('Qwen3-ASR 精转写完成（带标点）。' + lvl, '');
         } else {
-          this.setStatus('Qwen 未返回文字（且无日志）。', 'error');
+          this.setStatus('Qwen 未返回文字（且无日志）。' + lvl, 'error');
         }
       } catch (e) {
         if (token === this._runToken) this.setStatus('Qwen 精转写失败：' + (e && e.message ? e.message : e), 'error');
@@ -8217,6 +8226,7 @@ exit 0
     _onEngine(name) {
       this._engineActive = name;
       const labels = {
+        whisper: 'Qwen3-ASR 离线神经识别（离线）',
         vosk: 'Vosk 离线神经识别（离线）',
         modern: 'Windows 现代语音识别（离线）',
         legacy: 'Windows 本地连续识别（离线 · SAPI）'
