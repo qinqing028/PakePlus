@@ -6531,7 +6531,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r43';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r44';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -6660,9 +6660,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       return out;
     },
 
-    async invokePowerShell(script) {
-      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
-        + u.encodePowerShell(script);
+    /* 执行一条完整的 powershell.exe 命令行并统一处理输出/错误（CLIXML 解码）。 */
+    async _runCmd(command) {
       const pending = u.tauriInvoke('run_command', { command });
       if (!pending) throw new Error('未检测到桌面运行环境');
       // PakePlus 的 run_command 失败时是直接 reject(字符串)，await 会在这里抛出，
@@ -6692,6 +6691,21 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         return String(result.stdout == null ? (result.output || '') : result.stdout);
       }
       return String(result == null ? '' : result);
+    },
+
+    async invokePowerShell(script) {
+      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
+        + u.encodePowerShell(script);
+      return this._runCmd(command);
+    },
+
+    /* 用 -Command 明文传脚本：相较 -EncodedCommand 可承载约 3 倍载荷（省去 UTF-16 base64 膨胀），
+       用于把多段分片拼进同一次 PowerShell 调用，显著减少进程数（PakePlus 的 run_command 是串行的，
+       进程数几乎等于总耗时）。脚本内不使用双引号（只有单引号与 base64），可安全包进双引号。 */
+    async invokePowerShellCmd(script) {
+      const s = String(script == null ? '' : script).replace(/"/g, '`"');
+      const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + s + '"';
+      return this._runCmd(command);
     },
 
     /* 给任意 Promise 加超时上限：到点即返回 fallback，绝不无限挂起。
@@ -8526,14 +8540,15 @@ exit 0
       return this._buildWavBlobFromChunks(this._feedPcmChunks, this._feedPcmSamples || 0);
     },
 
-    /* 把一个 WAV Blob 写到 %TEMP%\<wavName>（base64 分块落盘，避开命令行长度上限）。
-       返回写入后的完整路径；失败返回空串。
-       r43：改为「并行分片 + 一次合并」——每片一个独立 PowerShell 进程写独立临时文件，
-       再一次性按序号合并解码为最终二进制。相比逐块 Add-Content 快数倍，避免停止时卡住。 */
+    /* 把 WAV Blob 写到 %TEMP%\<wavName>。返回完整路径；失败时 throw（附带可读原因）。
+       速度关键：PakePlus 的 run_command 串行执行，每个 powershell.exe 冷启动约 1 秒，
+       因此这里把多个分片拼进同一条 `-Command`（每次写 3 片），进程数降到约 1/3；
+       若 -Command 不可用则自动退回逐片 -EncodedCommand（慢但稳）。
+       合并阶段校验「分片数/拼接长度」，缺片或坏片直接报错，绝不生成损坏的 WAV。 */
     async _writeBlobToTempFile(blob, wavName, onProgress) {
       let bytes;
-      try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
-      if (!bytes || !bytes.length) return '';
+      try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { throw new Error('读取录音数据失败'); }
+      if (!bytes || !bytes.length) throw new Error('录音数据为空');
       let b64 = '';
       // 关键：分块必须是 3 的倍数，否则每块 btoa 都会带 '=' 填充，拼起来整段 base64 失效
       // （r42 的 32768 不是 3 的倍数 → 生成的 WAV 早在 32KB 处就损坏，Qwen 只能读出开头几个字）。
@@ -8542,62 +8557,75 @@ exit 0
         for (let i = 0; i < bytes.length; i += CH) {
           b64 += btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + CH)));
         }
-      } catch (e) { return ''; }
+      } catch (e) { throw new Error('录音编码失败：' + ((e && e.message) || e)); }
       const tag = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
       const prefix = 'fc-stt-part-' + tag + '-';
       const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
-      const chunk = 9000;                       // 经 -EncodedCommand 膨胀后仍低于 32767 上限
+      const CHUNK = 9000;                        // 每片 base64 长度（3 片 ≈ 27000，仍在命令行上限内）
+      const BATCH = 3;                           // 一次 PowerShell 调用写 3 片
       const parts = [];
-      for (let i = 0; i < b64.length; i += chunk) parts.push(b64.slice(i, i + chunk));
+      for (let i = 0; i < b64.length; i += CHUNK) parts.push(b64.slice(i, i + CHUNK));
       const total = parts.length;
-      let idx = 0, done = 0;
-      const CONC = 8;                            // 并行写分片，显著缩短大文件落盘时间
-      const failed = [];
-      const writePart = async (i) => {
-        const nm = prefix + String(i).padStart(6, '0') + '.txt';
-        await this.invokePowerShell("[IO.File]::WriteAllText((Join-Path $env:TEMP " + q(nm) + "), " + q(parts[i]) + ", [System.Text.Encoding]::ASCII)");
-      };
-      const worker = async () => {
-        while (true) {
-          const i = idx++;
-          if (i >= total) return;
-          try { await writePart(i); } catch (e) { failed.push(i); }
-          done++;
-          if (onProgress) { try { onProgress(done, total); } catch (e) {} }
+      const nameOf = (i) => prefix + String(i).padStart(6, '0') + '.txt';
+      let done = 0;
+      const tick = () => { done++; if (onProgress) { try { onProgress(done, total); } catch (e) {} } };
+      const oneScript = (i) => "[IO.File]::WriteAllText((Join-Path $env:TEMP " + q(nameOf(i)) + "), " + q(parts[i]) + ", [System.Text.Encoding]::ASCII)";
+
+      let useCmd = true;
+      for (let i = 0; i < total; i += BATCH) {
+        const batch = [];
+        for (let j = i; j < Math.min(i + BATCH, total); j++) batch.push(j);
+        let ok = false;
+        if (useCmd) {
+          let script = '';
+          for (const j of batch) script += (script ? '; ' : '') + oneScript(j);
+          try { await this.invokePowerShellCmd(script); ok = true; }
+          catch (e) { useCmd = false; ok = false; }
         }
-      };
-      try {
-        await Promise.all(Array.from({ length: Math.min(CONC, total) }, worker));
-        // 若并发被运行环境拒绝导致个别分片失败，串行重试；仍有失败则放弃，
-        // 绝不把残缺分片合并成损坏的 WAV（否则 Qwen 只会读出开头几个字）。
-        if (failed.length) {
-          const retry = failed.slice(); failed.length = 0;
-          for (const i of retry) { try { await writePart(i); } catch (e) { failed.push(i); } }
+        if (!ok) {
+          // 退回逐片（-EncodedCommand，最稳）
+          for (const j of batch) await this.invokePowerShell(oneScript(j));
         }
-        if (failed.length) return '';
-        // 一次合并：按文件名序号排序拼接 base64 → 解码为二进制写目标 → 清理分片
-        await this.invokePowerShell(
-          "$ps=@(Get-ChildItem -LiteralPath $env:TEMP -Filter '" + prefix + "*.txt' -ErrorAction SilentlyContinue | Sort-Object Name); " +
-          "$sb=New-Object System.Text.StringBuilder; foreach($p in $ps){ [void]$sb.Append([IO.File]::ReadAllText($p.FullName)) }; " +
-          "try { [IO.File]::WriteAllBytes((Join-Path $env:TEMP " + q(wavName) + "), [Convert]::FromBase64String($sb.ToString())) } catch {}; " +
-          "$ps | Remove-Item -Force -ErrorAction SilentlyContinue"
-        );
-      } catch (e) { return ''; }
-      try {
-        return String((await this.invokePowerShell("(Join-Path $env:TEMP " + q(wavName) + ")")) || '').trim();
-      } catch (e) { return ''; }
+        for (let k = 0; k < batch.length; k++) tick();
+      }
+
+      // 一次合并：按序号拼接 base64 → 解码 → 写 WAV；先校验分片数量与拼接长度。
+      const joinScript =
+        "$ps=@([IO.Directory]::GetFiles($env:TEMP, " + q(prefix + '*.txt') + ") | Sort-Object); " +
+        "if ($ps.Count -ne " + total + ") { throw ('分片缺失：写入 ' + $ps.Count + ' / 应为 ' + " + total + ") }; " +
+        "$sb=New-Object System.Text.StringBuilder; foreach($p in $ps){ [void]$sb.Append([IO.File]::ReadAllText($p)) }; " +
+        "$s=$sb.ToString(); " +
+        "if ($s.Length -ne " + b64.length + ") { throw ('分片数据不完整：' + $s.Length + ' / 应为 ' + " + b64.length + ") }; " +
+        "[IO.File]::WriteAllBytes((Join-Path $env:TEMP " + q(wavName) + "), [Convert]::FromBase64String($s)); " +
+        "$ps | Remove-Item -Force -ErrorAction SilentlyContinue; " +
+        // 末尾输出完整路径，省去再加一次 PowerShell 调用去查路径
+        "(Join-Path $env:TEMP " + q(wavName) + ")";
+      let joined = false, lastErr = null, out = '';
+      for (let attempt = 0; attempt < 2 && !joined; attempt++) {
+        try { out = String((await this.invokePowerShell(joinScript)) || '').trim(); joined = true; }
+        catch (e) { lastErr = e; }
+      }
+      if (!joined) throw new Error('合并录音分片失败：' + ((lastErr && lastErr.message) || '未知错误'));
+      let path = out;
+      if (!path) {
+        try { path = String((await this.invokePowerShell("(Join-Path $env:TEMP " + q(wavName) + ")")) || '').trim(); } catch (e) { path = ''; }
+      }
+      if (!path) throw new Error('录音文件写入后无法定位（TEMP）');
+      return path;
     },
 
-    /* 把浏览器侧整段 WAV 写到 %TEMP%\\fc-stt-browser.wav；不足 1 秒直接返回空。 */
+    /* 把浏览器侧整段 WAV 写到 %TEMP%\\fc-stt-browser-<tag>.wav（唯一名，避免旧文件被占用）。
+       不足 1 秒返回空。 */
     async _writeBrowserWav() {
       const blob = this._buildBrowserWavBlob();
       if (!blob) return '';
       let bytes;
       try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
       if (!bytes || bytes.length < 32044) return '';   // 不足 1 秒不必兜底
-      const self = this;
-      return this._writeBlobToTempFile(blob, 'fc-stt-browser.wav', (d, t) => {
-        try { self.setStatus('正在保存录音（' + d + '/' + t + '）…暂勿关闭窗口', ''); } catch (e) {}
+      const wavName = 'fc-stt-browser-' + Date.now().toString(36) + '.wav';
+      const self = this, t0 = Date.now();
+      return this._writeBlobToTempFile(blob, wavName, (d, t) => {
+        try { self.setStatus('正在保存录音（' + d + '/' + t + '，已 ' + Math.round((Date.now() - t0) / 1000) + ' 秒）…暂勿关闭窗口', ''); } catch (e) {}
       });
     },
 
@@ -9145,13 +9173,23 @@ exit 0
         await this._withTimeout(this._flushRead(), 3000, null);
         this._workerPromise = null;
         this._engineActive = null;
-        // 整段录音落盘交 Qwen：写盘用分片并行 + 进度提示，且受总超时保护。
+        // 整段录音落盘交 Qwen：写盘分片批量化 + 进度提示，且受总超时保护。
         const need = (this._feedPcmSamples || 0) >= 16000;
         this.setStatus(need ? '正在保存录音…' : '正在准备转写…', '');
-        const wavPath = await this._withTimeout(this._pickFinalWav(), 180000, '');
+        let pick;
+        try {
+          // 用结果对象承载成功/失败，避免超时封装把异常吞成空串而丢失具体原因
+          pick = await this._withTimeout(
+            this._pickFinalWav().then(v => ({ ok: true, v })).catch(e => ({ ok: false, msg: (e && e.message) || '保存失败' })),
+            240000, { ok: false, msg: '保存超时（超过 4 分钟）。录音较长或系统繁忙，请重试或缩短录音。' }
+          );
+        } catch (e) { pick = { ok: false, msg: (e && e.message) || '保存失败' }; }
+        const wavPath = (pick && pick.ok) ? pick.v : '';
         if (!wavPath) {
           const has = !!this.finalText.trim();
-          this.setStatus(has ? '已停止转写。' : '已停止转写，未采到可转写的录音（请检查麦克风后重试）。', has ? '' : 'error');
+          const msg = (pick && pick.msg) || '未采到可转写的录音';
+          this.setStatus(has ? '已停止转写。' : ('已停止转写：' + msg), has ? '' : 'error');
+          if (!has) { try { u.toast('语音转写：' + msg, 'error', 8000); } catch (e) {} }
           this.syncBtn();
           this.render();
           return;
