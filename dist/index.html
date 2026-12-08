@@ -6531,7 +6531,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r41';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r42';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -6593,8 +6593,19 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _ownMicStream: null,      // 自己开的流（停止时需 track.stop()）；复用录像流时为 null
     _feedPcmChunks: null,      // 浏览器侧兜底：累积的 16k 单声道 Int16 PCM 块
     _feedPcmSamples: 0,        // 累积 PCM 采样数
-    _feedSentBytes: 0,         // 浏览器已 POST 给 C# 的字节数（诊断用）
+    _feedSentBytes: 0,         // 浏览器已产出的 16k PCM 字节数（诊断用，与是否送达 C# 无关）
     _feedNoDataWarned: false,
+    _feedUrl: null,            // 最佳努力 POST 给 C# 的地址；为空则不 POST（断句完全在浏览器侧）
+    _feedWatchdog: null,       // 定时器：每秒尝试 resume 被挂起的 AudioContext
+    // ---- 浏览器侧 VAD 断句（镜像 C# FeedPcm，不再依赖本机 HTTP 能否送达） ----
+    _vadBuf: null,             // 当前句累积的 Int16Array 块
+    _vadSamples: 0,            // 当前句采样数
+    _vadPre: null,             // 静音期 preroll 环形缓冲（避免吞词头）
+    _vadPreSamples: 0,
+    _vadSpeech: false,
+    _vadSilenceMs: 0,
+    _vadSegSeq: 0,
+    _vadWritePromise: null,    // 串行化分段文件落盘，保证序号与入队顺序
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
@@ -8053,39 +8064,50 @@ exit 0
       }
     },
 
-    /* 准备好 16kHz AudioContext（已 running）。优先复用录像那条已解锁的 AC，
-       否则新建并 resume。在 getUserMedia 成功后立即调用（最接近用户手势），
-       可最大限度避免被自动播放策略挂起导致 onaudioprocess 永不触发。 */
+    /* 准备好 16kHz AudioContext（已 running）。
+       关键：AC 常驻不关闭（_stopStreamFeed 只断图、不关 AC），下次启动直接复用并 resume，
+       避免「第二次开始转写发=0B（新建的 AC 没有用户手势无法 resume）」。
+       仅当现有 AC 已 closed 时才重建。优先复用录像那条已解锁的 AC。 */
     async _ensureFeedAc() {
-      if (this._feedAc) return true;
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
-      let ac = null, createdNew = false;
-      try {
-        const rec = (window.FC && FC.recorder && FC.recorder.rec) || null;
-        if (rec && rec.softChain && rec.softChain.ac && rec.softChain.ac.state === 'running') ac = rec.softChain.ac;
-      } catch (e) {}
+      let ac = this._feedAc;
+      if (ac && ac.state === 'closed') { ac = null; this._feedAc = null; }
+      let createdNew = false;
       if (!ac) {
-        try { ac = new AC({ sampleRate: 16000 }); createdNew = true; }
-        catch (e) { try { ac = new AC(); createdNew = true; } catch (e2) { ac = null; } }
+        try {
+          const rec = (window.FC && FC.recorder && FC.recorder.rec) || null;
+          if (rec && rec.softChain && rec.softChain.ac && rec.softChain.ac.state === 'running') ac = rec.softChain.ac;
+        } catch (e) {}
+        if (!ac) {
+          try { ac = new AC({ sampleRate: 16000 }); createdNew = true; }
+          catch (e) { try { ac = new AC(); createdNew = true; } catch (e2) { ac = null; } }
+        }
+        if (!ac) return false;
+        this._feedAc = ac;
+        this._feedCreatedNew = createdNew;
       }
-      if (!ac) return false;
-      this._feedAc = ac;
-      this._feedCreatedNew = createdNew;
-      try { if (ac.state !== 'running') { try { await ac.resume(); } catch (e) {} } } catch (e) {}
-      if (ac.state !== 'running') { this._feedAc = null; return false; }
-      return true;
+      // 在最接近用户手势的时刻把 AC 拉起；多试几次，应对 WebView2 偶发的首次 resume 未生效。
+      for (let i = 0; i < 6; i++) {
+        if (ac.state === 'running') break;
+        try { await ac.resume(); } catch (e) {}
+        if (ac.state === 'running') break;
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return ac.state === 'running';
     },
 
-    /* worker 上报监听端口后，建 graph 把麦克风流接进 ScriptProcessor，开始取 16k PCM：
-       ① POST 给 C# 做实时断句；② 同步累积给浏览器侧兜底（停止后落盘交 Qwen）。
-       AC 与 stream 已由 _acquireMicStream / _ensureFeedAc 提前准备好，这里只建图。 */
-    _startStreamFeed(port) {
+    /* 建 graph 把麦克风流接进 ScriptProcessor，开始取 16k PCM：
+       ① 浏览器侧 VAD 断句（_vadFeed）→ 落盘 fc-stt-bseg-*.wav → 复用 _drainSegments 实时转写；
+       ② 同步累积给浏览器侧兜底（停止后整段落盘交 Qwen）；
+       ③ 若 _feedUrl 已被 worker 赋值，最佳努力 POST 给 C#（本机网络放行时 C# 也会同步落盘/断句）。
+       注意：不再依赖本机 HTTP 能否送达——断句完全在浏览器侧完成，彻底绕开 WebView2 把
+       127.0.0.1 请求拦掉（PNA 预检不通过）的问题。AC 与 stream 已提前准备好，这里只建图。 */
+    _startStreamFeed() {
       if (this._feedSp) return;                       // graph 已建
       if (!this._feedAc || !this._feedStream) return;
       const ac = this._feedAc;
       const stream = this._feedStream;
-      const url = 'http://127.0.0.1:' + port + '/pcm';
       try {
         const src = ac.createMediaStreamSource(stream);
         const sp = ac.createScriptProcessor(4096, 1, 1);
@@ -8121,39 +8143,144 @@ exit 0
               let s = samples[i]; if (s > 1) s = 1; else if (s < -1) s = -1;
               i16[i] = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
             }
-            // 浏览器侧兜底：同步累积这份 16k 单声道 PCM。若 HTTP 馈送被拦/C# 没收到，
-            // 停止后用这份落盘交给 Qwen，保证整段转写一定有声音。
+            // ① 兜底累积整段 PCM（停止后整段精转写用）
             if (this._feedPcmSamples < MAX_PCM_SAMPLES) {
               try { this._feedPcmChunks.push(i16.slice()); this._feedPcmSamples += i16.length; } catch (e) {}
             }
-            // 浏览器实际产出并尝试发出的字节：发>0 但 C# 收=0 → 本机网络/预检被拦；
-            // 发=0 → 音频通道（AudioContext）被挂起，根本没采到声音。
+            // ② 浏览器侧 VAD 断句：不依赖本机 HTTP，实时出字
+            try { this._vadFeed(i16); } catch (e) {}
+            // ③ 诊断：浏览器实际产出的 16k PCM 字节（与是否送达 C# 无关）
             this._feedSentBytes += i16.byteLength;
-            // 用 cors（而非 no-cors）：WebView2 下若触发 Private Network Access，
-            // no-cors 会被直接拦截不发预检；cors 会发预检，而 C# 已回
-            // Access-Control-Allow-Private-Network: true，预检通过后真实 POST 才能送达。
-            fetch(url, { method: 'POST', mode: 'cors', body: i16.buffer }).catch(() => {});
+            // ④ 最佳努力 POST 给 C#（被拦也不影响 ①②）
+            if (this._feedUrl) {
+              try { fetch(this._feedUrl, { method: 'POST', mode: 'cors', body: i16.buffer }).catch(() => {}); } catch (e) {}
+            }
           } catch (err) {}
         };
         const mute = ac.createGain();
         mute.gain.value = 0;
         src.connect(sp); sp.connect(mute); mute.connect(ac.destination);
         this._feedSp = sp; this._feedSrc = src;
-        this._streamPort = port;
+        // 看门狗：WebView2 下 AudioContext 偶发被自动播放策略挂起（表现为采几秒就停、
+        // "50 秒只转出几个字"），每秒尝试 resume，保证整段录音都采得到。
+        if (this._feedWatchdog) { try { clearInterval(this._feedWatchdog); } catch (e) {} }
+        this._feedWatchdog = setInterval(() => {
+          try {
+            const a = this._feedAc;
+            if (a && a.state && a.state !== 'running') { try { a.resume(); } catch (e) {} }
+          } catch (e) {}
+        }, 1000);
       } catch (e) {
         try { u.toast('实时转写音频通道启动失败：' + (e && e.message || e), 'error', 4000); } catch (_) {}
       }
     },
 
+    /* worker 上报监听端口后置上 URL，onaudioprocess 才会开始最佳努力 POST。
+       断句不依赖它，所以即使 worker 没起来/端口没到，实时转写也照常工作。 */
+    _setFeedPort(port) {
+      if (port > 0) this._feedUrl = 'http://127.0.0.1:' + port + '/pcm';
+    },
+
     _stopStreamFeed() {
+      // 先把正在采的最后一句（若有）落盘，避免丢失
+      try { if (this._feedSp) this._flushVadSegment(); } catch (e) {}
+      try { if (this._feedWatchdog) { clearInterval(this._feedWatchdog); this._feedWatchdog = null; } } catch (e) {}
       try { if (this._feedSp) { this._feedSp.onaudioprocess = null; this._feedSp.disconnect(); } } catch (e) {}
       try { if (this._feedSrc) this._feedSrc.disconnect(); } catch (e) {}
-      // 复用录像的 AudioContext 时不能关（录像还在用）；只有自己新建的才关。
-      if (this._feedCreatedNew) { try { if (this._feedAc) this._feedAc.close(); } catch (e) {} }
-      this._feedAc = null; this._feedSp = null; this._feedSrc = null;
-      // 自己 getUserMedia 开的麦要关掉（任务栏话筒图标消失）；复用录像流的不关（录像还在用）。
+      this._feedSp = null; this._feedSrc = null; this._feedUrl = null;
+      // 关键：不关闭、不置空 _feedAc——保持 AudioContext 常驻，下次启动直接复用并 resume，
+      // 避免「第二次开始转写发=0B（AC 挂起）」。复用录像 AC 时本来也不能关。
       if (this._ownMicStream) { try { this._ownMicStream.getTracks().forEach(t => t.stop()); } catch (e) {} this._ownMicStream = null; }
       this._feedStream = null;
+    },
+
+    /* 浏览器侧 VAD：镜像 C# FeedPcm 的常量与状态机（阈值 320 RMS、静音 650ms、
+       最短 900ms、最长 8000ms、前置 300ms），在 16k 单声道 Int16 PCM 上逐块处理。
+       到句界就 _flushVadSegment 落盘一个分段 WAV 并交给 _drainSegments 实时转写。 */
+    _vadFeed(i16) {
+      if (!i16 || !i16.length) return;
+      const TH = 320, SIL = 650, MIN = 900, MAX = 8000, PRE = 300;
+      let sum = 0;
+      for (let i = 0; i < i16.length; i++) { const v = i16[i]; sum += v * v; }
+      const rms = Math.sqrt(sum / i16.length);
+      const ms = i16.length / 16;                 // 16 采样 = 1ms @16k
+      if (!this._vadBuf) { this._vadBuf = []; this._vadSamples = 0; }
+      if (rms >= TH) {
+        if (!this._vadSpeech) {
+          this._vadSpeech = true;
+          // 把静音期的 preroll 并入句首，避免吞掉词头
+          if (this._vadPre && this._vadPre.length) {
+            for (const p of this._vadPre) { this._vadBuf.push(p); this._vadSamples += p.length; }
+          }
+          this._vadPre = []; this._vadPreSamples = 0;
+        }
+        this._vadSilenceMs = 0;
+        this._vadBuf.push(i16.slice()); this._vadSamples += i16.length;
+      } else if (this._vadSpeech) {
+        this._vadBuf.push(i16.slice()); this._vadSamples += i16.length;
+        this._vadSilenceMs += ms;
+      } else {
+        // 静音期：维护 preroll 环形缓冲
+        if (!this._vadPre) { this._vadPre = []; this._vadPreSamples = 0; }
+        const copy = i16.slice();
+        this._vadPre.push(copy); this._vadPreSamples += copy.length;
+        const maxPre = (PRE * 16000) / 1000;     // 300ms ≈ 4800 samples
+        while (this._vadPreSamples > maxPre && this._vadPre.length > 1) {
+          this._vadPreSamples -= this._vadPre[0].length;
+          this._vadPre.shift();
+        }
+        return;
+      }
+      const totalMs = this._vadSamples / 16;
+      if (this._vadSpeech && ((this._vadSilenceMs >= SIL && totalMs >= MIN) || totalMs >= MAX)) {
+        this._flushVadSegment();
+      }
+    },
+
+    _resetVad() {
+      this._vadBuf = []; this._vadSamples = 0;
+      this._vadPre = []; this._vadPreSamples = 0;
+      this._vadSpeech = false; this._vadSilenceMs = 0;
+      this._vadSegSeq = 0;
+      this._vadWritePromise = null;
+    },
+
+    /* 把当前累积的一句 PCM 写成 fc-stt-bseg-<n>.wav 并入队转写。
+       落盘通过 _vadWritePromise 串行化，保证分段序号与入队顺序一致；调用方（stop）
+       可 await _waitVadWrites() 等所有分段写完再做整段精转写。 */
+    _flushVadSegment() {
+      const samples = this._vadSamples || 0;
+      const chunks = this._vadBuf ? this._vadBuf.slice() : [];
+      const tk = this._runToken;
+      this._vadBuf = []; this._vadSamples = 0;
+      this._vadSpeech = false; this._vadSilenceMs = 0;
+      this._vadPre = []; this._vadPreSamples = 0;
+      const MIN_SAMPLES = (900 * 16000) / 1000;   // 不足 900ms 丢弃（同 C# WriteSeg）
+      if (samples < MIN_SAMPLES) return;
+      const seq = ++this._vadSegSeq;
+      const durMs = Math.round(samples / 16);
+      const run = async () => {
+        try {
+          const blob = this._buildWavBlobFromChunks(chunks, samples);
+          if (!blob) return;
+          const path = await this._writeBlobToTempFile(blob, 'fc-stt-bseg-' + seq + '.wav');
+          if (path) this._enqueueSegment(path, durMs, tk);
+        } catch (e) {}
+      };
+      this._vadWritePromise = (this._vadWritePromise || Promise.resolve()).then(run, run);
+    },
+
+    _waitVadWrites() {
+      return this._vadWritePromise || Promise.resolve();
+    },
+
+    /* 清理上一轮残留的浏览器侧分段文件（fc-stt-bseg-*.wav）。fire-and-forget。 */
+    _cleanBrowserSegFiles() {
+      try {
+        this.invokePowerShell(
+          "try { Get-ChildItem -LiteralPath $env:TEMP -Filter 'fc-stt-bseg-*.wav' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}"
+        ).catch(() => {});
+      } catch (e) {}
     },
 
     async _startOffline() {
@@ -8181,7 +8308,10 @@ exit 0
       this._feedPcmSamples = 0;
       this._feedSentBytes = 0;
       this._feedNoDataWarned = false;
+      this._feedUrl = null;
+      this._resetVad();
       this._stopStreamFeed();
+      this._cleanBrowserSegFiles();   // 清掉上轮残留的浏览器侧分段文件（fire-and-forget）
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
@@ -8216,11 +8346,11 @@ exit 0
         this._startTs = Date.now();
       }
       this.setStatus('正在启动麦克风采集（构建' + BUILD_TAG + '）…', 'ok');
-      // 统一由浏览器开麦：复用录像那一路 MediaStream，或自己 getUserMedia 开一路，
-      // 再经本机 127.0.0.1 端口把 16k PCM POST 给 C# 做实时断句。
-      // 不再让 C# 用 winmm 直接开麦：硬件常不原生支持 16kHz，winmm 不会重采样，
-      // 导致 waveInOpen 失败/收不到数据，且不显示任务栏话筒图标（"麦根本没打开"）。
-      // 浏览器 getUserMedia 会自动重采样，录像时已证明可用。
+      // 统一由浏览器开麦：复用录像那一路 MediaStream，或自己 getUserMedia 开一路。
+      // 实时断句完全在浏览器侧 VAD（_vadFeed）完成，不再依赖把 16k PCM POST 给本机 C#
+      // ——WebView2/PakePlus 会把 127.0.0.1 的 POST 拦掉（PNA 预检不通过），导致
+      // "浏览器已发出 N 字节但 C# 未收到"。worker 仍启动，用于设备诊断与本机放行时的 C# 侧同步落盘。
+      // 浏览器 getUserMedia 会自动重采样（硬件常不原生支持 16kHz），录像时已证明可用。
       const micOk = await this._acquireMicStream();
       if (!micOk || !(await this._ensureFeedAc())) {
         this._stopStreamFeed();
@@ -8231,6 +8361,7 @@ exit 0
         return;
       }
       this._streamMode = true;
+      this._startStreamFeed();   // 拿到麦+AC 立即采音，不等 worker 端口，避免丢开头几个字
       const streamPort = 19531;
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
       this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()), streamPort)).then(
@@ -8358,10 +8489,10 @@ exit 0
       } catch (e) { return 0; }
     },
 
-    /* 把浏览器侧累积的 16k 单声道 PCM 拼成标准 WAV Blob（16kHz/16bit/mono）。 */
-    _buildBrowserWavBlob() {
-      const n = this._feedPcmSamples || 0;
-      if (!n || !this._feedPcmChunks || !this._feedPcmChunks.length) return null;
+    /* 把一组 16k 单声道 Int16 PCM 块拼成标准 WAV Blob（16kHz/16bit/mono，44 字节头）。
+       整段兜底与分段断句共用此构造器。 */
+    _buildWavBlobFromChunks(chunks, n) {
+      if (!n || !chunks || !chunks.length) return null;
       const dataLen = n * 2;
       const buf = new ArrayBuffer(44 + dataLen);
       const dv = new DataView(buf);
@@ -8374,8 +8505,8 @@ exit 0
       wr(36, 'data'); dv.setUint32(40, dataLen, true);
       const out = new Int16Array(buf, 44, n);
       let off = 0;
-      for (let ci = 0; ci < this._feedPcmChunks.length && off < n; ci++) {
-        const c = this._feedPcmChunks[ci];
+      for (let ci = 0; ci < chunks.length && off < n; ci++) {
+        const c = chunks[ci];
         const take = Math.min(c.length, n - off);
         out.set(c.subarray(0, take), off);
         off += take;
@@ -8383,14 +8514,16 @@ exit 0
       return new Blob([buf], { type: 'audio/wav' });
     },
 
-    /* 把浏览器侧 WAV 写到 %TEMP%\\fc-stt-browser.wav（base64 分块落盘，避开命令行长度上限）。
-       返回写入后的完整路径；失败返回空串。 */
-    async _writeBrowserWav() {
-      const blob = this._buildBrowserWavBlob();
-      if (!blob) return '';
+    _buildBrowserWavBlob() {
+      return this._buildWavBlobFromChunks(this._feedPcmChunks, this._feedPcmSamples || 0);
+    },
+
+    /* 把一个 WAV Blob 写到 %TEMP%\<wavName>（base64 分块落盘，避开命令行长度上限）。
+       返回写入后的完整路径；失败返回空串。整段兜底与分段断句共用。 */
+    async _writeBlobToTempFile(blob, wavName) {
       let bytes;
       try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
-      if (!bytes || bytes.length < 32044) return '';   // 不足 1 秒不必兜底
+      if (!bytes || !bytes.length) return '';
       let b64 = '';
       const CH = 0x8000;
       try {
@@ -8399,9 +8532,8 @@ exit 0
         }
       } catch (e) { return ''; }
       const tag = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
-      const b64Name = 'fc-stt-bwav-b64-' + tag + '.txt';
+      const b64Name = 'fc-stt-wav-b64-' + tag + '.txt';
       try { await this._writeTempB64(b64Name, b64); } catch (e) { return ''; }
-      const wavName = 'fc-stt-browser.wav';
       const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
       try {
         await this.invokePowerShell(
@@ -8414,6 +8546,16 @@ exit 0
       try {
         return String((await this.invokePowerShell("(Join-Path $env:TEMP " + q(wavName) + ")")) || '').trim();
       } catch (e) { return ''; }
+    },
+
+    /* 把浏览器侧整段 WAV 写到 %TEMP%\\fc-stt-browser.wav；不足 1 秒直接返回空。 */
+    async _writeBrowserWav() {
+      const blob = this._buildBrowserWavBlob();
+      if (!blob) return '';
+      let bytes;
+      try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
+      if (!bytes || bytes.length < 32044) return '';   // 不足 1 秒不必兜底
+      return this._writeBlobToTempFile(blob, 'fc-stt-browser.wav');
     },
 
     /* 决定最终交给 Qwen 的 WAV：优先 C# 侧录音；若其为空（<1s）且浏览器侧累积了足够 PCM，
@@ -8434,10 +8576,14 @@ exit 0
       return wav;
     },
 
-    /* ---- 准实时：C# 每检测到一句停顿就落一个分段 WAV，这里串行转写并追加文字 ---- */
-    _enqueueSegment(path, durMs) {
+    /* ---- 准实时：浏览器侧 VAD（或 C#）检测到一句停顿就落一个分段 WAV，这里串行转写并追加文字 ---- */
+    _enqueueSegment(path, durMs, token) {
       if (!path) return;
-      this._segQueue.push({ path, dur: durMs || 0, token: this._runToken });
+      // 整段精转写进行中时，迟到的分段不再入队：精转写会用整段结果覆盖实时结果，
+      // 且避免分段转写与整段转写并发写同一个 fc-stt-qwen.txt 临时文件。
+      if (this._whisperBusy) return;
+      const tk = token != null ? token : this._runToken;
+      this._segQueue.push({ path, dur: durMs || 0, token: tk });
       this._drainSegments();
     },
 
@@ -8570,6 +8716,7 @@ exit 0
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (this._whisperOnly) {
+        await this._waitVadWrites();   // 等浏览器侧最后一句分段落盘并入队，再精转写整段
         const wav = await this._pickFinalWav();
         if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在用 Qwen3-ASR 转写已录部分…', '');
         else this.setStatus('录音已结束，正在用 Qwen3-ASR 转写…', '');
@@ -8667,29 +8814,27 @@ exit 0
     },
 
     _captureDiagText() {
-      return '模式=' + (this._streamMode ? 'stream(HTTP馈送)' : 'mic(waveIn)')
-        + '；C#收=' + this._captureBytes() + 'B；浏览器发=' + (this._feedSentBytes || 0) + 'B';
+      const sent = this._feedSentBytes || 0;
+      let s = '浏览器采=' + sent + 'B';
+      if (this._streamMode) s += '；C#收=' + this._captureBytes() + 'B';
+      return s;
     },
 
-    /* 纯 Qwen 模式：聆听约 6 秒仍没采到任何音频 → 明确告警，帮用户定位是馈送断了还是麦克风问题。
-       只在 C# 侧字节为 0 时触发；若 C# 已在收数据只是还没出字，不算故障。 */
+    /* 纯 Qwen 模式：聆听约 6 秒。
+       - 浏览器已采到音（sent>0）→ 通道正常，只是还没检测到语音/断句，提示用户说话（非故障）；
+       - 浏览器 0 字节 → AudioContext 被挂起或麦克风无输入，明确告警指导用户。 */
     _checkNoData() {
       if (this._feedNoDataWarned || !this.listening || !this._whisperOnly) return;
       if (this.finalText.trim() || (this.interimText || '').trim()) return;
       if (Date.now() - this._startTs < 6000) return;
-      if (this._captureBytes() > 0) return;
       this._feedNoDataWarned = true;
       const sent = this._feedSentBytes || 0;
-      let t;
-      if (this._streamMode) {
-        if (sent > 0) {
-          t = '【构建' + BUILD_TAG + '】浏览器已发出 ' + sent + ' 字节但 C# 未收到（本机 HTTP 馈送被拦）。将自动改用浏览器侧录音；实时断句可能不出现，停止后整段转写仍可用。';
-        } else {
-          t = '【构建' + BUILD_TAG + '】未采集到麦克风音频：浏览器侧也未发出数据（音频通道被挂起）。请先点击页面任意位置，再开始录像/转写；并确认麦克风未静音、默认录音设备正确。' + this._captureDiagText();
-        }
-      } else {
-        t = '【构建' + BUILD_TAG + '】未采集到麦克风音频（waveIn 收到 0 字节）。请检查：①麦克风未静音；②Windows 默认录音设备是否为你正在说话的麦；③设置→隐私和安全性→麦克风→「允许桌面应用访问麦克风」开启。' + this._captureDiagText();
+      if (sent > 0) {
+        const t = '【构建' + BUILD_TAG + '】麦克风已开启并正在采音（已采 ' + sent + ' 字节），请对着麦克风说话；说完停顿约半秒即出字，停止后用 Qwen3-ASR 精转写整段。' + this._captureDiagText();
+        this.setStatus(t, '');
+        return;
       }
+      const t = '【构建' + BUILD_TAG + '】未采集到麦克风音频（音频通道被挂起或麦克风无输入）。请先点击页面任意位置后重试，并确认麦克风未静音、默认录音设备正确。' + this._captureDiagText();
       this.setStatus(t, 'error');
       try { u.toast('语音转写：' + t, 'error', 9000); } catch (e) {}
     },
@@ -8789,7 +8934,8 @@ exit 0
       if (msg.indexOf('vosk_modeldir=') === 0) { this._voskModel = msg.slice('vosk_modeldir='.length); return; }
       if (msg.indexOf('vosk_port=') === 0) {
         const p = parseInt(msg.slice('vosk_port='.length), 10);
-        if (!isNaN(p) && this._streamMode) this._startStreamFeed(p);
+        // 采音 graph 已在拿到麦后立即建好；这里只置上 URL 开启最佳努力 POST（断句不依赖它）
+        if (!isNaN(p) && this._streamMode) this._setFeedPort(p);
         return;
       }
       if (msg.indexOf('round=') === 0) {
@@ -8950,6 +9096,7 @@ exit 0
       try { if (this._workerPromise) await this._workerPromise; } catch (e) {}
       // worker 退出时会补写最后一句分段，这里再读一次，确保不丢
       try { await this._flushRead(); } catch (e) {}
+      await this._waitVadWrites();   // 等浏览器侧最后一句分段落盘并入队，再精转写整段
       const wavPath = await this._pickFinalWav();
       this._workerPromise = null;
       this._engineActive = null;
@@ -9022,6 +9169,13 @@ exit 0
     },
 
     init() {
+      // 任何用户手势都尝试把常驻 AudioContext resume：WebView2 下 AC 可能被自动播放策略挂起，
+      // 用户点击页面任意位置即可重新拉活（看门狗也会每秒兜底）。
+      const resumeFeedAc = () => {
+        try { const a = this._feedAc; if (a && a.state && a.state !== 'running') a.resume(); } catch (e) {}
+      };
+      document.addEventListener('pointerdown', resumeFeedAc, { passive: true });
+      document.addEventListener('keydown', resumeFeedAc, { passive: true });
       const toggleBtn = $('btn-stt-toggle');
       if (!toggleBtn) return;
       toggleBtn.addEventListener('click', () => this.toggle());
