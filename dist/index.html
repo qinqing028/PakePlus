@@ -6531,7 +6531,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r42';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r43';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -6584,6 +6584,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _segDone: 0,
     _segWaiters: [],
     _runToken: 0,
+    _stopping: false,
     _streamMode: false,
     _feedAc: null,
     _feedSp: null,
@@ -6691,6 +6692,19 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         return String(result.stdout == null ? (result.output || '') : result.stdout);
       }
       return String(result == null ? '' : result);
+    },
+
+    /* 给任意 Promise 加超时上限：到点即返回 fallback，绝不无限挂起。
+       用于 stop() 等关键路径——即使底层 PowerShell 调用永不返回，界面也能恢复。 */
+    _withTimeout(p, ms, fallback) {
+      return new Promise(res => {
+        let done = false;
+        const t = setTimeout(() => { if (!done) { done = true; res(fallback); } }, ms);
+        Promise.resolve(p).then(
+          v => { if (!done) { done = true; clearTimeout(t); res(v); } },
+          () => { if (!done) { done = true; clearTimeout(t); res(fallback); } }
+        );
+      });
     },
 
     exportTxt(withTs) {
@@ -8147,14 +8161,9 @@ exit 0
             if (this._feedPcmSamples < MAX_PCM_SAMPLES) {
               try { this._feedPcmChunks.push(i16.slice()); this._feedPcmSamples += i16.length; } catch (e) {}
             }
-            // ② 浏览器侧 VAD 断句：不依赖本机 HTTP，实时出字
-            try { this._vadFeed(i16); } catch (e) {}
-            // ③ 诊断：浏览器实际产出的 16k PCM 字节（与是否送达 C# 无关）
+            // r43：实时断句已关闭（本机文件桥下逐段落盘会拖死界面）。
+            // 这里只累积整段 PCM 并统计采集量子，停止后一次性整段转写。
             this._feedSentBytes += i16.byteLength;
-            // ④ 最佳努力 POST 给 C#（被拦也不影响 ①②）
-            if (this._feedUrl) {
-              try { fetch(this._feedUrl, { method: 'POST', mode: 'cors', body: i16.buffer }).catch(() => {}); } catch (e) {}
-            }
           } catch (err) {}
         };
         const mute = ac.createGain();
@@ -8182,8 +8191,6 @@ exit 0
     },
 
     _stopStreamFeed() {
-      // 先把正在采的最后一句（若有）落盘，避免丢失
-      try { if (this._feedSp) this._flushVadSegment(); } catch (e) {}
       try { if (this._feedWatchdog) { clearInterval(this._feedWatchdog); this._feedWatchdog = null; } } catch (e) {}
       try { if (this._feedSp) { this._feedSp.onaudioprocess = null; this._feedSp.disconnect(); } } catch (e) {}
       try { if (this._feedSrc) this._feedSrc.disconnect(); } catch (e) {}
@@ -8362,6 +8369,7 @@ exit 0
       }
       this._streamMode = true;
       this._startStreamFeed();   // 拿到麦+AC 立即采音，不等 worker 端口，避免丢开头几个字
+      this.setStatus('正在录音（构建' + BUILD_TAG + '）：请对着麦克风说话，说完点击「停止转写」后整段转写。', 'ok');
       const streamPort = 19531;
       // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
       this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()), streamPort)).then(
@@ -8519,28 +8527,60 @@ exit 0
     },
 
     /* 把一个 WAV Blob 写到 %TEMP%\<wavName>（base64 分块落盘，避开命令行长度上限）。
-       返回写入后的完整路径；失败返回空串。整段兜底与分段断句共用。 */
-    async _writeBlobToTempFile(blob, wavName) {
+       返回写入后的完整路径；失败返回空串。
+       r43：改为「并行分片 + 一次合并」——每片一个独立 PowerShell 进程写独立临时文件，
+       再一次性按序号合并解码为最终二进制。相比逐块 Add-Content 快数倍，避免停止时卡住。 */
+    async _writeBlobToTempFile(blob, wavName, onProgress) {
       let bytes;
       try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
       if (!bytes || !bytes.length) return '';
       let b64 = '';
-      const CH = 0x8000;
+      // 关键：分块必须是 3 的倍数，否则每块 btoa 都会带 '=' 填充，拼起来整段 base64 失效
+      // （r42 的 32768 不是 3 的倍数 → 生成的 WAV 早在 32KB 处就损坏，Qwen 只能读出开头几个字）。
+      const CH = 24000;                          // 24000 = 3*8000，且远低于 fromCharCode 参数上限
       try {
         for (let i = 0; i < bytes.length; i += CH) {
           b64 += btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + CH)));
         }
       } catch (e) { return ''; }
       const tag = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
-      const b64Name = 'fc-stt-wav-b64-' + tag + '.txt';
-      try { await this._writeTempB64(b64Name, b64); } catch (e) { return ''; }
+      const prefix = 'fc-stt-part-' + tag + '-';
       const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+      const chunk = 9000;                       // 经 -EncodedCommand 膨胀后仍低于 32767 上限
+      const parts = [];
+      for (let i = 0; i < b64.length; i += chunk) parts.push(b64.slice(i, i + chunk));
+      const total = parts.length;
+      let idx = 0, done = 0;
+      const CONC = 8;                            // 并行写分片，显著缩短大文件落盘时间
+      const failed = [];
+      const writePart = async (i) => {
+        const nm = prefix + String(i).padStart(6, '0') + '.txt';
+        await this.invokePowerShell("[IO.File]::WriteAllText((Join-Path $env:TEMP " + q(nm) + "), " + q(parts[i]) + ", [System.Text.Encoding]::ASCII)");
+      };
+      const worker = async () => {
+        while (true) {
+          const i = idx++;
+          if (i >= total) return;
+          try { await writePart(i); } catch (e) { failed.push(i); }
+          done++;
+          if (onProgress) { try { onProgress(done, total); } catch (e) {} }
+        }
+      };
       try {
+        await Promise.all(Array.from({ length: Math.min(CONC, total) }, worker));
+        // 若并发被运行环境拒绝导致个别分片失败，串行重试；仍有失败则放弃，
+        // 绝不把残缺分片合并成损坏的 WAV（否则 Qwen 只会读出开头几个字）。
+        if (failed.length) {
+          const retry = failed.slice(); failed.length = 0;
+          for (const i of retry) { try { await writePart(i); } catch (e) { failed.push(i); } }
+        }
+        if (failed.length) return '';
+        // 一次合并：按文件名序号排序拼接 base64 → 解码为二进制写目标 → 清理分片
         await this.invokePowerShell(
-          "$b=Join-Path $env:TEMP " + q(b64Name) + "; " +
-          "$w=Join-Path $env:TEMP " + q(wavName) + "; " +
-          "try { $raw=[IO.File]::ReadAllText($b); [IO.File]::WriteAllBytes($w,[Convert]::FromBase64String($raw)) } catch {}; " +
-          "try { Remove-Item -LiteralPath $b -Force -ErrorAction SilentlyContinue } catch {}"
+          "$ps=@(Get-ChildItem -LiteralPath $env:TEMP -Filter '" + prefix + "*.txt' -ErrorAction SilentlyContinue | Sort-Object Name); " +
+          "$sb=New-Object System.Text.StringBuilder; foreach($p in $ps){ [void]$sb.Append([IO.File]::ReadAllText($p.FullName)) }; " +
+          "try { [IO.File]::WriteAllBytes((Join-Path $env:TEMP " + q(wavName) + "), [Convert]::FromBase64String($sb.ToString())) } catch {}; " +
+          "$ps | Remove-Item -Force -ErrorAction SilentlyContinue"
         );
       } catch (e) { return ''; }
       try {
@@ -8555,25 +8595,25 @@ exit 0
       let bytes;
       try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return ''; }
       if (!bytes || bytes.length < 32044) return '';   // 不足 1 秒不必兜底
-      return this._writeBlobToTempFile(blob, 'fc-stt-browser.wav');
+      const self = this;
+      return this._writeBlobToTempFile(blob, 'fc-stt-browser.wav', (d, t) => {
+        try { self.setStatus('正在保存录音（' + d + '/' + t + '）…暂勿关闭窗口', ''); } catch (e) {}
+      });
     },
 
-    /* 决定最终交给 Qwen 的 WAV：优先 C# 侧录音；若其为空（<1s）且浏览器侧累积了足够 PCM，
-       用浏览器侧兜底 WAV（stream 模式下 HTTP 馈送被拦时的保命路径）。 */
+    /* 决定最终交给 Qwen 的 WAV。r43：实时与录音都在浏览器侧，C# 侧因 HTTP 被拦通常为 0，
+       故优先用浏览器侧整段录音；仅当浏览器侧没有足够音频时才回落到 C# 侧文件。 */
     async _pickFinalWav() {
+      if ((this._feedPcmSamples || 0) >= 16000) {
+        const bw = await this._writeBrowserWav();
+        if (bw) return bw;
+      }
       let wav = this._voskWav || '';
       if (wav) {
         const sz = await this._fileSize(wav);
         if (sz >= 32044) return wav;   // C# 侧录音有效
       }
-      if ((this._feedPcmSamples || 0) >= 16000) {
-        const bw = await this._writeBrowserWav();
-        if (bw) {
-          try { this.setStatus('C# 侧未采到音频，已改用浏览器侧录音转写…', ''); } catch (e) {}
-          return bw;
-        }
-      }
-      return wav;
+      return wav || '';
     },
 
     /* ---- 准实时：浏览器侧 VAD（或 C#）检测到一句停顿就落一个分段 WAV，这里串行转写并追加文字 ---- */
@@ -8660,7 +8700,8 @@ exit 0
       this._whisperBusy = true;
       this.setStatus('正在用 Qwen3-ASR 精转写（整段，可能较慢）…', '');
       try {
-        await this.invokePowerShell(this._whisperRunScript(wav));
+        const rr = await this._withTimeout(this.invokePowerShell(this._whisperRunScript(wav)), 240000, null);
+        if (rr === null) { this.setStatus('Qwen 转写超时（录音过长或模型过慢），请缩短录音后重试。', 'error'); return; }
         const raw = await this._readWhisperResult();
         if (token !== this._runToken) return;
         let txt = raw, lv = null;
@@ -8716,8 +8757,9 @@ exit 0
       this._engineActive = null;
       this.invokePowerShell(this._restoreDevScript()).catch(() => {});
       if (this._whisperOnly) {
-        await this._waitVadWrites();   // 等浏览器侧最后一句分段落盘并入队，再精转写整段
-        const wav = await this._pickFinalWav();
+        await this._waitVadWrites();
+        this.setStatus('正在保存录音…', '');
+        const wav = await this._withTimeout(this._pickFinalWav(), 180000, '');
         if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在用 Qwen3-ASR 转写已录部分…', '');
         else this.setStatus('录音已结束，正在用 Qwen3-ASR 转写…', '');
         this.syncBtn();
@@ -8830,7 +8872,7 @@ exit 0
       this._feedNoDataWarned = true;
       const sent = this._feedSentBytes || 0;
       if (sent > 0) {
-        const t = '【构建' + BUILD_TAG + '】麦克风已开启并正在采音（已采 ' + sent + ' 字节），请对着麦克风说话；说完停顿约半秒即出字，停止后用 Qwen3-ASR 精转写整段。' + this._captureDiagText();
+        const t = '【构建' + BUILD_TAG + '】麦克风已开启并正在采音（已采 ' + sent + ' 字节），请对着麦克风说话；说完点击「停止转写」，随后整段转写。' + this._captureDiagText();
         this.setStatus(t, '');
         return;
       }
@@ -8846,7 +8888,7 @@ exit 0
       this._hintShown = true;
       if (this._whisperOnly) {
         if (this._feedNoDataWarned) return;   // 6 秒时已给出“未采到音频”告警，不再用普通提示覆盖
-        let h = '【构建' + BUILD_TAG + '】正在录音，说完一句停顿约半秒即出字；停止后用 Qwen3-ASR 精转写整段。';
+        let h = '【构建' + BUILD_TAG + '】正在录音：说完点击「停止转写」后用 Qwen3-ASR 整段转写（本模式不做实时断句）。';
         h += ' ' + this._captureDiagText();
         h += ' Qwen=' + (this._whisperExe ? '就绪' : '未安装（请放到 D:\\hhsp\\qwen）');
         this.setStatus(h, '');
@@ -8894,7 +8936,7 @@ exit 0
     _onEngine(name) {
       this._engineActive = name;
       const labels = {
-        whisper: 'Qwen3-ASR 实时断句（离线）',
+        whisper: 'Qwen3-ASR 录音（离线 · 停止后整段转写）',
         vosk: 'Vosk 离线神经识别（离线）',
         modern: 'Windows 现代语音识别（离线）',
         legacy: 'Windows 本地连续识别（离线 · SAPI）'
@@ -9062,7 +9104,7 @@ exit 0
     },
 
     async start() {
-      if (this.listening) return;
+      if (this.listening || this._stopping) return;
       const ready = await this.waitReady(1500);
       if (ready) { await this._startOffline(); return; }
       if (SR) {
@@ -9075,9 +9117,12 @@ exit 0
 
     async stop() {
       if (!this.listening && !this._workerPromise && !this.rec) return;
+      if (this._stopping) return;
+      this._stopping = true;
       this._shouldListen = false;
       const wasWeb = !!this.rec;
       this.listening = false;
+      this.syncBtn();
       this._stopPolling();
       this._stopStreamFeed();
       if (wasWeb) {
@@ -9088,23 +9133,34 @@ exit 0
         this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
         this.syncBtn();
         this.render();
+        this._stopping = false;
         return;
       }
-      this.setStatus('正在结束识别…', '');
-      try { await this.invokePowerShell(this._stopScript()); } catch (e) {}
-      try { await this._flushRead(); } catch (e) {}
-      try { if (this._workerPromise) await this._workerPromise; } catch (e) {}
-      // worker 退出时会补写最后一句分段，这里再读一次，确保不丢
-      try { await this._flushRead(); } catch (e) {}
-      await this._waitVadWrites();   // 等浏览器侧最后一句分段落盘并入队，再精转写整段
-      const wavPath = await this._pickFinalWav();
-      this._workerPromise = null;
-      this._engineActive = null;
-      if (this._segRunning || this._segQueue.length) this.setStatus('正在整理最后一句…', '');
-      else this.setStatus(this.finalText.trim() ? '已停止转写。' : '已停止转写，暂无内容。', '');
-      this.syncBtn();
-      this.render();
-      if (wavPath) this._refineWithWhisper(wavPath);
+      try {
+        this.setStatus('正在结束识别…', '');
+        // 所有等待都加超时上限：即使底层 PowerShell 调用永不返回，界面也绝不卡死。
+        await this._withTimeout(this.invokePowerShell(this._stopScript()).catch(() => {}), 6000, null);
+        await this._withTimeout(this._flushRead(), 4000, null);
+        await this._withTimeout((this._workerPromise || Promise.resolve()).catch(() => {}), 6000, null);
+        await this._withTimeout(this._flushRead(), 3000, null);
+        this._workerPromise = null;
+        this._engineActive = null;
+        // 整段录音落盘交 Qwen：写盘用分片并行 + 进度提示，且受总超时保护。
+        const need = (this._feedPcmSamples || 0) >= 16000;
+        this.setStatus(need ? '正在保存录音…' : '正在准备转写…', '');
+        const wavPath = await this._withTimeout(this._pickFinalWav(), 180000, '');
+        if (!wavPath) {
+          const has = !!this.finalText.trim();
+          this.setStatus(has ? '已停止转写。' : '已停止转写，未采到可转写的录音（请检查麦克风后重试）。', has ? '' : 'error');
+          this.syncBtn();
+          this.render();
+          return;
+        }
+        this.render();
+        this._refineWithWhisper(wavPath);   // 异步精转写（内部有超时与错误提示）
+      } finally {
+        this._stopping = false;
+      }
     },
 
     toggle() {
