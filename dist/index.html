@@ -8219,7 +8219,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
   const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r51';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r52';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8293,6 +8293,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _voskWaveDevs: '',          // 系统录音设备数（来自 waveInGetNumDevs，定位“找不到麦”）
     _voskWaveUsed: '',          // 实际成功打开的录音设备（MAPPER 或设备号）
     _nativeModeWarned: false,   // r51：是否已告警“原生未激活”（避免重复 toast）
+    _nativeCbs: 0,              // C# 数据回调次数（心跳 cb=N；0=驱动的数据回调从未触发→抢麦/异常）
+    _micStartTs: 0,             // 浏览器麦克风开始采样的时刻（“无数据”告警以此计时，避免原生模式误报）
     _feedNoDataWarned: false,
     _feedUrl: null,            // 最佳努力 POST 给 C# 的地址；为空则不 POST（断句完全在浏览器侧）
     _feedWatchdog: null,       // 定时器：每秒尝试 resume 被挂起的 AudioContext
@@ -9906,7 +9908,7 @@ exit 0
        （浏览器自动重采样，不受硬件原生格式限制），彻底废弃 C# winmm 直接开麦。 */
     async _acquireMicStream() {
       const rec = this._getRecorderStream();
-      if (rec) { this._feedStream = rec; this._ownMicStream = null; return true; }
+      if (rec) { this._feedStream = rec; this._ownMicStream = null; this._micStartTs = Date.now(); return true; }
       try {
         const md = navigator.mediaDevices;
         if (!md || typeof md.getUserMedia !== 'function') return false;
@@ -9915,7 +9917,7 @@ exit 0
           try { if (s) s.getTracks().forEach(t => t.stop()); } catch (e) {}
           return false;
         }
-        this._feedStream = s; this._ownMicStream = s; return true;
+        this._feedStream = s; this._ownMicStream = s; this._micStartTs = Date.now(); return true;
       } catch (e) {
         return false;
       }
@@ -10156,6 +10158,8 @@ exit 0
       this._voskWaveDevs = '';
       this._voskWaveUsed = '';
       this._nativeModeWarned = false;
+      this._nativeCbs = 0;
+      this._micStartTs = 0;
       this._whisperBusy = false;
       this._runToken = (this._runToken || 0) + 1;
       const rid = this._runToken;
@@ -10206,30 +10210,13 @@ exit 0
         this._startTs = Date.now();
       }
       this.setStatus('正在启动麦克风采集（构建' + BUILD_TAG + '）…', 'ok');
-      // 统一由浏览器开麦：复用录像那一路 MediaStream，或自己 getUserMedia 开一路。
-      // 实时断句完全在浏览器侧 VAD（_vadFeed）完成，不再依赖把 16k PCM POST 给本机 C#
-      // ——WebView2/PakePlus 会把 127.0.0.1 的 POST 拦掉（PNA 预检不通过），导致
-      // "浏览器已发出 N 字节但 C# 未收到"。worker 仍启动，用于设备诊断与本机放行时的 C# 侧同步落盘。
-      // 浏览器 getUserMedia 会自动重采样（硬件常不原生支持 16kHz），录像时已证明可用。
-      const micOk = await this._acquireMicStream();
-      if (!micOk || !(await this._ensureFeedAc())) {
-        this._stopStreamFeed();
-        this.listening = false;
-        this.setStatus('无法启动麦克风采集：请在系统设置中允许麦克风权限，并点击页面任意位置后重试。', 'error');
-        try { u.toast('语音转写：无法获取麦克风，请检查麦克风权限。', 'error', 6000); } catch (e) {}
-        this.syncBtn();
-        return;
-      }
-      this._streamMode = true;
-      this._startStreamFeed();   // 拿到麦+AC 立即采音，不等 worker 端口，避免丢开头几个字
-      // 录音期间后台预热模型缓存：等用户说完点停止时，模型多半已在内存里，停止→转写几乎瞬时加载。
-      this._kickQwenWarm();
-      this._liveStart();              // 麦克风已就绪：启动「边说边转」定时器（按静音切块、分段转写并实时显示）
-      this.setStatus('正在录音（构建' + BUILD_TAG + '）：边录边转写，识别结果会实时显示；说完点击「停止转写」补齐剩余部分。', 'ok');
-      // r50：streamPort=0 → worker 走 FcVosk.Run（C# 原生 waveIn 直写 %TEMP%\fc-stt-capture.wav），
-      // 不再走 RunHttp 把 PCM 回传/逐片写盘。1 小时会议靠原生直写磁盘，零传输、零 backlog。
+      // r52 关键修复：原生优先、独占麦克风。
+      // 旧逻辑无论是否录像都先用浏览器 getUserMedia 开麦，结果 C# 的 waveIn 虽能打开默认设备
+      // （实测 wave用=MAPPER）却收不到任何数据（原生收=0B）——同一个麦克风被浏览器流先占用。
+      // 长录音只能退回「逐片 PowerShell 写盘」的浏览器兜底，5 分钟就积压到“保存超时”。
+      // 现改为：先只启动 C# 原生 waveIn 直写 capture.wav，探测到心跳有数据后，浏览器不再开麦；
+      // 只有原生探测失败（如设备被别的程序独占/驱动异常）时才回退浏览器采音。
       const streamPort = 0;
-      // worker 脚本较长，用 gzip 压缩后传递，避开 Windows 命令行 32767 字符上限（错误 206）。
       this._workerPromise = this._runBigPowerShell(this._workerScript(u.utf8ToBase64(this._cleanTargetDevice()), streamPort)).then(
         async () => {
           // 旧会话的回调不能干扰新会话（否则连点两次会互相踩状态，表现为“无法重新开始”）
@@ -10250,6 +10237,29 @@ exit 0
         }
       );
       this._pollTimer = setTimeout(() => this._poll(), 300);
+      // 录音期间后台预热模型缓存：等用户说完点停止时，模型多半已在内存里，停止→转写几乎瞬时加载。
+      this._kickQwenWarm();
+      this._liveStart();
+      // 探测原生采集是否已激活（心跳 bytes>0）。成功→原生直写，浏览器不开麦；失败→回退浏览器采音。
+      const nativeFirst = await this._probeNative(12000);
+      if (rid !== this._runToken || !this.listening) return;
+      if (nativeFirst) {
+        this.setStatus('正在录音（构建' + BUILD_TAG + '，原生直写）：识别结果会按段实时显示；说完点击「停止转写」补齐剩余部分。', 'ok');
+      } else {
+        this.setStatus('原生采集未激活，正在切换到浏览器采音（构建' + BUILD_TAG + '）…', '');
+        const micOk = await this._acquireMicStream();
+        if (!micOk || !(await this._ensureFeedAc())) {
+          this._stopStreamFeed();
+          this.listening = false;
+          this.setStatus('无法启动麦克风采集：请在系统设置中允许麦克风权限，并点击页面任意位置后重试。', 'error');
+          try { u.toast('语音转写：无法获取麦克风，请检查麦克风权限。', 'error', 6000); } catch (e) {}
+          this.syncBtn();
+          return;
+        }
+        this._streamMode = true;
+        this._startStreamFeed();
+        this.setStatus('正在录音（构建' + BUILD_TAG + '，浏览器兜底）：识别结果会实时显示；说完点击「停止转写」补齐剩余部分。', 'ok');
+      }
       this._checkWhisper();
       if (!this._offlineHinted) {
         this._offlineHinted = true;
@@ -11345,6 +11355,7 @@ exit 0
       let s = '模式=' + (native ? '原生直写' : '浏览器兜底');
       s += '；浏览器采=' + (this._feedSentBytes || 0) + 'B';
       s += '；原生收=' + (this._nativeBytes || 0) + 'B';
+      s += '；原生回调=' + (this._nativeCbs || 0) + '次';
       if (this._voskWaveDevs) s += '；录音设备=' + this._voskWaveDevs + '个';
       if (this._voskWaveUsed) s += '；wave用=' + this._voskWaveUsed;
       if (this._voskWaveFail) s += '；wave_fail=' + this._voskWaveFail;
@@ -11357,8 +11368,10 @@ exit 0
        - 浏览器 0 字节 → AudioContext 被挂起或麦克风无输入，明确告警指导用户。 */
     _checkNoData() {
       if (this._feedNoDataWarned || !this.listening || !this._whisperOnly) return;
+      // r52：原生直写模式下浏览器不开麦，_feedSentBytes 恒为 0，不能据此误报“未采到音频”。
+      if (!this._streamMode) return;
       if (this.finalText.trim() || (this.interimText || '').trim()) return;
-      if (Date.now() - this._startTs < 6000) return;
+      if (Date.now() - (this._micStartTs || this._startTs) < 6000) return;
       this._feedNoDataWarned = true;
       const sent = this._feedSentBytes || 0;
       if (sent > 0) {
@@ -11369,6 +11382,17 @@ exit 0
       const t = '【构建' + BUILD_TAG + '】未采集到麦克风音频（音频通道被挂起或麦克风无输入）。请先点击页面任意位置后重试，并确认麦克风未静音、默认录音设备正确。' + this._captureDiagText();
       this.setStatus(t, 'error');
       try { u.toast('语音转写：' + t, 'error', 9000); } catch (e) {}
+    },
+
+    /* r52：原生优先——等待 C# 原生采集心跳（bytes>0）证明已在写盘。成功返回 true，超时返回 false。 */
+    async _probeNative(maxMs) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < maxMs) {
+        if (this._nativeOk && this._voskWav) return true;
+        if (!this.listening) return false;
+        await new Promise(r => setTimeout(r, 250));
+      }
+      return !!(this._nativeOk && this._voskWav);
     },
 
     /* r51：长录音（党政会议约 1 小时）只能靠 C# 原生 waveIn 直写磁盘。
@@ -11396,6 +11420,8 @@ exit 0
     /* 聆听超过 SILENCE_HINT_MS 仍无文字 → 提示可能的设备/音量问题（只提示一次） */
     _maybeSilenceHint() {
       if (this._hintShown || !this.listening || this.finalText.trim() || (this.interimText || '').trim()) return;
+      // r52：原生直写模式由 _liveTickNative 按段出字，这里不做“无字”提示，避免覆盖原生状态。
+      if (this._nativeOk && this._voskWav) return;
       if (Date.now() - this._startTs < SILENCE_HINT_MS) return;
       this._hintShown = true;
       if (this._whisperOnly) {
@@ -11490,6 +11516,8 @@ exit 0
           this._nativeBytes = parseInt(m[1], 10) || 0;
           if (this._nativeBytes > 0) this._nativeOk = true;
         }
+        const mc = /(?:^|\s)cb=(\d+)/.exec(this._voskHb);
+        if (mc) this._nativeCbs = parseInt(mc[1], 10) || 0;
         return;
       }
       if (msg.indexOf('vosk_wave_devs=') === 0) { this._voskWaveDevs = msg.slice('vosk_wave_devs='.length); return; }
