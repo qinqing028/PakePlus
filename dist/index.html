@@ -2231,7 +2231,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
       <section class="side-pane" id="pane-voice">
         <div class="tts-panel">
-          <div class="tts-tip" id="tts-tip">正在检测桌面环境…</div>
+          <div class="tts-tip" id="tts-tip" hidden="">正在检测桌面环境…</div>
 
           <div class="tts-label"><span>配音文本</span><span id="tts-count">0/500</span></div>
           <textarea id="tts-text" maxlength="500" placeholder="输入需要转为语音的文字（最多 500 字）
@@ -2241,7 +2241,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
             <span>朗读者</span>
             <button class="tts-link" id="btn-tts-refresh" type="button">刷新</button>
           </div>
-          <select id="tts-voice"><option value="">正在检测桌面环境…</option></select>
+          <select id="tts-voice" disabled=""><option value="">请在 PakePlus 桌面版中使用</option></select>
 
           <div class="tts-range">
             <span>语速</span>
@@ -2523,7 +2523,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     <div class="stt-body">
       <textarea id="stt-text" readonly="" placeholder="点击「开始转写」后，对着麦克风说话，识别结果会实时显示在这里…
 （识别语言：简体中文）"></textarea>
-      <div class="stt-status" id="stt-status"></div>
+      <div class="stt-status" id="stt-status">当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。</div>
       <div class="stt-err" id="stt-err" hidden=""></div>
       <div class="stt-meta">
         <span id="stt-count">0 字</span>
@@ -2585,7 +2585,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
 </div>
 
-<div class="toast-wrap" id="toast-wrap"></div>
+<div class="toast-wrap" id="toast-wrap"><div class="toast error"><svg class=""><use href="#i-close"></use></svg><span>当前为浏览器环境，离线配音不可用（需调系统语音引擎）。请用 PakePlus 打包成 exe 后运行。</span></div></div>
 <div class="drop-overlay" id="drop-overlay"><div><svg><use href="#i-upload"></use></svg><strong>松开以导入素材</strong></div></div>
 
 <script>
@@ -8218,7 +8218,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r50';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
+  const BUILD_TAG = 'r51';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8289,6 +8290,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _nativeOk: false,           // C# 原生采集是否已在写盘（心跳 bytes>0）
     _nativeBytes: 0,            // C# 原生采集已写入字节数（来自心跳）
     _voskWaveFail: '',          // 原生 waveInOpen 失败码（RecordOnly 下仍保持常驻，靠浏览器兜底）
+    _voskWaveDevs: '',          // 系统录音设备数（来自 waveInGetNumDevs，定位“找不到麦”）
+    _voskWaveUsed: '',          // 实际成功打开的录音设备（MAPPER 或设备号）
+    _nativeModeWarned: false,   // r51：是否已告警“原生未激活”（避免重复 toast）
     _feedNoDataWarned: false,
     _feedUrl: null,            // 最佳努力 POST 给 C# 的地址；为空则不 POST（断句完全在浏览器侧）
     _feedWatchdog: null,       // 定时器：每秒尝试 resume 被挂起的 AudioContext
@@ -8874,6 +8878,7 @@ public static class FcVosk {
   [DllImport("winmm.dll")] static extern int waveInStop(IntPtr hwi);
   [DllImport("winmm.dll")] static extern int waveInReset(IntPtr hwi);
   [DllImport("winmm.dll")] static extern int waveInClose(IntPtr hwi);
+  [DllImport("winmm.dll")] static extern int waveInGetNumDevs();
 
   const uint WAVE_MAPPER = 0xFFFFFFFF;
   const uint CALLBACK_FUNCTION = 0x30000;
@@ -8923,7 +8928,25 @@ public static class FcVosk {
         Emit("DBG:vosk_wav=" + _wavPath);
       } catch { _wav = null; }
       _cb = new WaveInProc(OnWave);
-      int rc = waveInOpen(out hwi, WAVE_MAPPER, ref fmt, _cb, IntPtr.Zero, CALLBACK_FUNCTION);
+      int numDevs = 0;
+      try { numDevs = waveInGetNumDevs(); } catch {}
+      Emit("DBG:vosk_wave_devs=" + numDevs);
+      // r51：浏览器 getUserMedia（含录像那一路）可能短暂独占默认设备，单次 waveInOpen 常失败。
+      // 先试 WAVE_MAPPER 3 次；仍失败则遍历 0..numDevs-1 逐个设备尝试，避免默认设备被占用时整路原生挂掉。
+      int rc = -1;
+      List<uint> tries = new List<uint>();
+      for (int t = 0; t < 3; t++) tries.Add(WAVE_MAPPER);
+      for (uint d = 0; d < numDevs; d++) tries.Add(d);
+      for (int ti = 0; ti < tries.Count; ti++) {
+        uint dev = tries[ti];
+        IntPtr h2;
+        rc = waveInOpen(out h2, dev, ref fmt, _cb, IntPtr.Zero, CALLBACK_FUNCTION);
+        string devLabel = (dev == WAVE_MAPPER) ? "MAPPER" : dev.ToString();
+        Emit("DBG:vosk_wave_try dev=" + devLabel + " rc=" + rc);
+        if (rc == 0) { hwi = h2; Emit("DBG:vosk_wave_used=" + devLabel); break; }
+        hwi = IntPtr.Zero;
+        if (ti < tries.Count - 1) Thread.Sleep(500);
+      }
       Emit("DBG:vosk_wave_rc=" + rc);
       if (rc != 0) {
         Emit("DBG:vosk_wave_fail=" + rc);
@@ -10130,6 +10153,9 @@ exit 0
       this._nativeOk = false;
       this._nativeBytes = 0;
       this._voskWaveFail = '';
+      this._voskWaveDevs = '';
+      this._voskWaveUsed = '';
+      this._nativeModeWarned = false;
       this._whisperBusy = false;
       this._runToken = (this._runToken || 0) + 1;
       const rid = this._runToken;
@@ -11303,6 +11329,7 @@ exit 0
       else { this._idlePolls++; }
       this._maybeSilenceHint();
       this._checkNoData();
+      this._checkNativeMode();
       const delay = this._idlePolls >= IDLE_BACKOFF_AFTER ? POLL_IDLE : POLL_ACTIVE;
       this._pollTimer = setTimeout(() => this._poll(), delay);
     },
@@ -11314,9 +11341,14 @@ exit 0
     },
 
     _captureDiagText() {
-      const sent = this._feedSentBytes || 0;
-      let s = '浏览器采=' + sent + 'B';
-      if (this._streamMode) s += '；C#收=' + this._captureBytes() + 'B';
+      const native = !!(this._nativeOk && this._voskWav);
+      let s = '模式=' + (native ? '原生直写' : '浏览器兜底');
+      s += '；浏览器采=' + (this._feedSentBytes || 0) + 'B';
+      s += '；原生收=' + (this._nativeBytes || 0) + 'B';
+      if (this._voskWaveDevs) s += '；录音设备=' + this._voskWaveDevs + '个';
+      if (this._voskWaveUsed) s += '；wave用=' + this._voskWaveUsed;
+      if (this._voskWaveFail) s += '；wave_fail=' + this._voskWaveFail;
+      if (this._voskWav) s += '；capture=' + this._voskWav;
       return s;
     },
 
@@ -11337,6 +11369,28 @@ exit 0
       const t = '【构建' + BUILD_TAG + '】未采集到麦克风音频（音频通道被挂起或麦克风无输入）。请先点击页面任意位置后重试，并确认麦克风未静音、默认录音设备正确。' + this._captureDiagText();
       this.setStatus(t, 'error');
       try { u.toast('语音转写：' + t, 'error', 9000); } catch (e) {}
+    },
+
+    /* r51：长录音（党政会议约 1 小时）只能靠 C# 原生 waveIn 直写磁盘。
+       浏览器兜底路径每次写盘都要新起一个 powershell.exe（冷启动 1~4 秒、串行），
+       5 分钟就积压到 _pickFinalWav 的 240s 超时，且录音中不出文字。
+       故录音超过 NATIVE_MODE_HINT_MS 仍未检测到原生心跳 → 一次性告警，让用户尽早核对，
+       而不是录到数分钟才发现白录。状态栏里的 模式/wave_fail/录音设备 可定位根因。 */
+    _checkNativeMode() {
+      if (this._nativeModeWarned || !this.listening || !this._whisperOnly) return;
+      if (this._nativeOk && this._voskWav) return;
+      if (Date.now() - this._startTs < NATIVE_MODE_HINT_MS) return;
+      this._nativeModeWarned = true;
+      const fail = this._voskWaveFail ? ('wave_fail=' + this._voskWaveFail) : '';
+      const devs = this._voskWaveDevs ? ('录音设备=' + this._voskWaveDevs + '个') : '';
+      const t = '【构建' + BUILD_TAG + '】警告：原生直写采集未激活' +
+        (fail ? '（' + fail + '）' : '') +
+        '，当前为浏览器兜底模式' + (devs ? '；' + devs : '') +
+        '。长录音停止后可能出现“保存超时”，且录音中可能不出文字。请检查：' +
+        '①麦克风是否被其他程序（含录像）独占；②Windows 默认录音设备是否正确；' +
+        '③设置→隐私→麦克风→允许桌面应用访问（开启）。诊断：' + this._captureDiagText();
+      this.setStatus(t, 'error');
+      try { u.toast('语音转写：' + t, 'error', 12000); } catch (e) {}
     },
 
     /* 聆听超过 SILENCE_HINT_MS 仍无文字 → 提示可能的设备/音量问题（只提示一次） */
@@ -11438,6 +11492,8 @@ exit 0
         }
         return;
       }
+      if (msg.indexOf('vosk_wave_devs=') === 0) { this._voskWaveDevs = msg.slice('vosk_wave_devs='.length); return; }
+      if (msg.indexOf('vosk_wave_used=') === 0) { this._voskWaveUsed = msg.slice('vosk_wave_used='.length); return; }
       if (msg.indexOf('vosk_wave_fail=') === 0) { this._voskWaveFail = msg.slice('vosk_wave_fail='.length); return; }
       if (msg.indexOf('vosk_wav=') === 0) { this._voskWav = msg.slice('vosk_wav='.length); return; }
       if (msg.indexOf('vosk_modeldir=') === 0) { this._voskModel = msg.slice('vosk_modeldir='.length); return; }
