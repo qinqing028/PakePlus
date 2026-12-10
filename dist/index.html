@@ -2231,7 +2231,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
       <section class="side-pane" id="pane-voice">
         <div class="tts-panel">
-          <div class="tts-tip" id="tts-tip" hidden="">正在检测桌面环境…</div>
+          <div class="tts-tip" id="tts-tip">正在检测桌面环境…</div>
 
           <div class="tts-label"><span>配音文本</span><span id="tts-count">0/500</span></div>
           <textarea id="tts-text" maxlength="500" placeholder="输入需要转为语音的文字（最多 500 字）
@@ -2241,7 +2241,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
             <span>朗读者</span>
             <button class="tts-link" id="btn-tts-refresh" type="button">刷新</button>
           </div>
-          <select id="tts-voice" disabled=""><option value="">请在 PakePlus 桌面版中使用</option></select>
+          <select id="tts-voice"><option value="">正在检测桌面环境…</option></select>
 
           <div class="tts-range">
             <span>语速</span>
@@ -2523,7 +2523,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     <div class="stt-body">
       <textarea id="stt-text" readonly="" placeholder="点击「开始转写」后，对着麦克风说话，识别结果会实时显示在这里…
 （识别语言：简体中文）"></textarea>
-      <div class="stt-status" id="stt-status">当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。</div>
+      <div class="stt-status" id="stt-status"></div>
       <div class="stt-err" id="stt-err" hidden=""></div>
       <div class="stt-meta">
         <span id="stt-count">0 字</span>
@@ -2585,7 +2585,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
 </div>
 
-<div class="toast-wrap" id="toast-wrap"><div class="toast error"><svg class=""><use href="#i-close"></use></svg><span>当前为浏览器环境，离线配音不可用（需调系统语音引擎）。请用 PakePlus 打包成 exe 后运行。</span></div></div>
+<div class="toast-wrap" id="toast-wrap"></div>
 <div class="drop-overlay" id="drop-overlay"><div><svg><use href="#i-upload"></use></svg><strong>松开以导入素材</strong></div></div>
 
 <script>
@@ -7850,7 +7850,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     /* Tauri v2 的 window.__TAURI__（尤其是 core 子模块）可能在页面脚本执行后
        才异步挂载完成，单次同步检测容易误判为“浏览器环境”并把界面永久锁死。
        这里轮询等待，最多 maxMs 毫秒，确保不误判。 */
-    async waitReady(maxMs = 2500) {
+    async waitReady(maxMs = 6000) {
       if (this.available()) return true;
       const t0 = Date.now();
       while (Date.now() - t0 < maxMs) {
@@ -7864,6 +7864,31 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
           '| internals.keys =', i ? Object.keys(i) : null);
       } catch (e) {}
       return false;
+    },
+
+    /* 启动首轮检测超时后，后台继续轮询 Tauri 注入：
+       - 注入只是较慢（PakePlus/Tauri 在部分机器上挂载晚于首轮）→ 一旦就绪立即恢复
+         下拉框并预读语音包，绝不弹“浏览器环境”的误报；
+       - 真正浏览器环境 → 累计 totalMs 仍未就绪，才弹一次提示并最终置灰。 */
+    async _bgRetryReady(totalMs = 12000) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < totalMs) {
+        await new Promise(r => setTimeout(r, 800));
+        if (this.available()) {
+          this.setTip('打开面板后自动读取 Windows 语音包…');
+          if (!this.loaded && !this.loading) this.preload();
+          this.syncButton();
+          return;
+        }
+      }
+      const tip = $('tts-tip');
+      if (tip) tip.hidden = true;
+      this.fillSelect([], '请在 PakePlus 桌面版中使用');
+      if (!this._envWarned) {
+        this._envWarned = true;
+        u.toast('当前为浏览器环境，离线配音不可用（需调系统语音引擎）。请用 PakePlus 打包成 exe 后运行。', 'error', 5000);
+      }
+      this.syncButton();
     },
 
     async runPowerShell(script) {
@@ -8067,6 +8092,12 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       if (!text) return;
       if (!voiceId) { u.toast('请先选择朗读者', 'info'); return; }
       if (!this.available()) {
+        // 点击时再补检一次：Tauri 注入可能刚完成，避免启动时误判后无法恢复。
+        if (await this.waitReady(2500)) {
+          if (!this.loaded && !this.loading) await this.preload();
+        }
+      }
+      if (!this.available()) {
         this.setStatus('当前为浏览器环境，配音需在 PakePlus 桌面版中使用。', 'error');
         return;
       }
@@ -8165,13 +8196,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
           this.setTip('打开面板后自动读取 Windows 语音包…');
           if (!this.loaded && !this.loading) this.preload();
         } else {
-          const tip = $('tts-tip');
-          if (tip) tip.hidden = true;
-          this.fillSelect([], '请在 PakePlus 桌面版中使用');
-          if (!this._envWarned) {
-            this._envWarned = true;
-            u.toast('当前为浏览器环境，离线配音不可用（需调系统语音引擎）。请用 PakePlus 打包成 exe 后运行。', 'error', 5000);
-          }
+          // 注入可能较慢，不立即判死：保持“正在检测”，交由后台继续重试。
+          this.fillSelect([], '正在检测桌面环境…');
+          this._bgRetryReady();
         }
         this.syncButton();
       });
@@ -8219,7 +8246,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
   const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r52';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r54';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8331,7 +8358,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     hasOffline() { return u.tauriReady(); },
 
-    async waitReady(maxMs = 2500) {
+    async waitReady(maxMs = 6000) {
       if (this.hasOffline()) return true;
       const t0 = Date.now();
       while (Date.now() - t0 < maxMs) {
@@ -10204,12 +10231,12 @@ exit 0
       // 正常情况下这里无需等待；若用户启动后立刻点击，则如实提示并等待，避免状态显示
       // “正在录音”但实际还没开始采音，导致开头的话丢失。
       if (!this._dllReady) {
-        this.setStatus('正在准备离线录音组件（首次启动需编译，约十余秒；之后会立即开始）…', '');
+        this.setStatus('正在准备麦克风（首次使用需编译组件，约十几秒）…尚未开始录音，请等提示「可以开始讲话」后再开口。', '');
         try { await this._warmup(); } catch (e) {}
         if (rid !== this._runToken || !this.listening) return;
         this._startTs = Date.now();
       }
-      this.setStatus('正在启动麦克风采集（构建' + BUILD_TAG + '）…', 'ok');
+      this.setStatus('正在启动麦克风（构建' + BUILD_TAG + '）…尚未开始录音，请稍候。', '');
       // r52 关键修复：原生优先、独占麦克风。
       // 旧逻辑无论是否录像都先用浏览器 getUserMedia 开麦，结果 C# 的 waveIn 虽能打开默认设备
       // （实测 wave用=MAPPER）却收不到任何数据（原生收=0B）——同一个麦克风被浏览器流先占用。
@@ -10244,7 +10271,8 @@ exit 0
       const nativeFirst = await this._probeNative(12000);
       if (rid !== this._runToken || !this.listening) return;
       if (nativeFirst) {
-        this.setStatus('正在录音（构建' + BUILD_TAG + '，原生直写）：识别结果会按段实时显示；说完点击「停止转写」补齐剩余部分。', 'ok');
+        this.setStatus('可以开始讲话了（构建' + BUILD_TAG + '，正在录音·原生直写）：识别结果按段实时显示，说完点「停止转写」补齐剩余部分。', 'ok');
+        u.toast('可以开始讲话了', 'success', 2500);
       } else {
         this.setStatus('原生采集未激活，正在切换到浏览器采音（构建' + BUILD_TAG + '）…', '');
         const micOk = await this._acquireMicStream();
@@ -10258,7 +10286,8 @@ exit 0
         }
         this._streamMode = true;
         this._startStreamFeed();
-        this.setStatus('正在录音（构建' + BUILD_TAG + '，浏览器兜底）：识别结果会实时显示；说完点击「停止转写」补齐剩余部分。', 'ok');
+        this.setStatus('可以开始讲话了（构建' + BUILD_TAG + '，正在录音·浏览器兜底）：识别结果会实时显示，说完点「停止转写」补齐剩余部分。', 'ok');
+        u.toast('可以开始讲话了', 'success', 2500);
       }
       this._checkWhisper();
       if (!this._offlineHinted) {
