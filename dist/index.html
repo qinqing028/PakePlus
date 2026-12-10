@@ -6559,7 +6559,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
   const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r58';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r59';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -6629,6 +6629,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _recSamples: 0,             // 浏览器侧累计采样数（不设上限，作为整场录音的总时钟/时长）
     _nativeOk: false,           // C# 原生采集是否已在写盘（心跳 bytes>0）
     _nativeBytes: 0,            // C# 原生采集已写入字节数（来自心跳）
+    _nativeLvl: 0,              // r59：最近一次心跳测得的有效音量（RMS，0=数字静音）
+    _nativeLvlMax: 0,           // r59：本轮录音出现过的最大音量（判断麦克风是否真的出过声）
     _voskWaveFail: '',          // 原生 waveInOpen 失败码（RecordOnly 下仍保持常驻，靠浏览器兜底）
     _voskWaveDevs: '',          // 系统录音设备数（来自 waveInGetNumDevs，定位“找不到麦”）
     _voskWaveUsed: '',          // 实际成功打开的录音设备（MAPPER 或设备号）
@@ -7171,6 +7173,8 @@ public static class FcVosk {
   static long _audioBytes = 0;
   static long _audioCbs = 0;
   static int _maxRet = 0;
+  static long _sqSum = 0;   // r59：最近心跳周期内采到的样本平方和（算有效音量用）
+  static long _sqCnt = 0;   // r59：参与统计的样本数
   static FileStream _wav = null;
   static string _wavPath = "";
   static readonly object _wavLock = new object();
@@ -7317,7 +7321,12 @@ public static class FcVosk {
         while (!_stopping) {
           Thread.Sleep(2000);
           if (_stopping) break;
-          try { Emit("DBG:vosk_hb bytes=" + _audioBytes + " cb=" + _audioCbs + " ret=" + _maxRet); } catch {}
+          try {
+            long ss = Interlocked.Exchange(ref _sqSum, 0);
+            long cc = Interlocked.Exchange(ref _sqCnt, 0);
+            double rms = cc > 0 ? Math.Sqrt((double)ss / (double)cc) : 0;
+            Emit("DBG:vosk_hb bytes=" + _audioBytes + " cb=" + _audioCbs + " ret=" + _maxRet + " lvl=" + (int)rms);
+          } catch {}
         }
       });
       hb.IsBackground = true; hb.Start();
@@ -7544,6 +7553,9 @@ public static class FcVosk {
           try {
             byte[] tmp = new byte[n];
             Marshal.Copy(h.lpData, tmp, 0, n);
+            // r59：统计有效音量（每 8 个采样取 1 个，算平方和）。仅正字节数不代表设备真在拾音：
+            // 部分 USB/蓝牙/驱动上电后前若干秒只输出数字静音（全 0），此时用户对着“哑麦”说话会整段丢失。
+            for (int si = 0; si + 1 < n; si += 16) { short sv = BitConverter.ToInt16(tmp, si); Interlocked.Add(ref _sqSum, (long)sv * sv); Interlocked.Add(ref _sqCnt, 1); }
             lock (_wavLock) { _wav.Write(tmp, 0, n); try { _wav.Flush(); } catch {} }
             // r50：RecordOnly 原生直写模式由前端按 25 秒窗口从 capture.wav 切片转写，
             // 不再走 C# 侧逐句 SEG（否则双路转写并发、互相覆盖文字）。
@@ -8521,6 +8533,8 @@ exit 0
       this._nativeModeWarned = false;
       this._nativeCbs = 0;
       this._lastNativeSecShown = -1;   // r56：原生模式状态栏“已采 N 秒”的上次显示值，避免重复写 DOM
+      this._nativeLvl = 0;
+      this._nativeLvlMax = 0;
       this._micStartTs = 0;
       this._whisperBusy = false;
       this._runToken = (this._runToken || 0) + 1;
@@ -8606,8 +8620,19 @@ exit 0
       const nativeFirst = await this._probeNative(12000);
       if (rid !== this._runToken || !this.listening) return;
       if (nativeFirst) {
-        this.setStatus('可以开始讲话了（构建' + BUILD_TAG + '，正在录音·原生直写）：识别结果按段实时显示，说完点「停止转写」补齐剩余部分。', 'ok');
-        u.toast('可以开始讲话了', 'success', 2500);
+        // r59：等麦克风真正出声后再提示“可以开始讲话”。waveIn 回调有正字节 ≠ 设备在拾音：
+        // 部分 USB/蓝牙/驱动上电后前若干秒只输出数字静音，旧逻辑此时就提示“可以讲话”，
+        // 用户对着哑麦数数 → 开头整段丢失（实测 1~15 全丢）。这里以心跳音量确认真有声音再提示。
+        this.setStatus('正在录音·原生直写（构建' + BUILD_TAG + '）：正在确认麦克风声音…', 'ok');
+        const sound = await this._awaitFirstSound(10000);
+        if (rid !== this._runToken || !this.listening) return;
+        if (sound) {
+          this.setStatus('可以开始讲话了（构建' + BUILD_TAG + '，正在录音·原生直写）：识别结果按段实时显示，说完点「停止转写」补齐剩余部分。', 'ok');
+          u.toast('可以开始讲话了', 'success', 2500);
+        } else {
+          this.setStatus('正在录音（构建' + BUILD_TAG + '）：已采 ' + Math.round((this._nativeBytes || 0) / 32000) + ' 秒，但麦克风暂未检测到声音（音量 ' + (this._nativeLvl || 0) + '）。请检查麦克风是否静音/选错设备；确认后直接讲话即可。', 'error');
+          u.toast('麦克风暂未检测到声音，请检查麦克风后直接讲话', 'error', 8000);
+        }
       } else {
         this.setStatus('原生采集未激活，正在切换到浏览器采音（构建' + BUILD_TAG + '）…', '');
         const micOk = await this._acquireMicStream();
@@ -8711,11 +8736,14 @@ exit 0
         // 多读回 WAV 头的采样率/声道/位深：确认喂给 Qwen 的就是 16k/单声道/16bit。
         // 头被改写对了但数据速率不对时这里会立刻暴露（排查“只吐 language”的关键证据）。
         "$dur=0; $peak=0; $rms=0; $sr=0; $ch=0; $bpp=0; try { $b=[IO.File]::ReadAllBytes($wav); $n=$b.Length; if ($n -ge 44) { $sr=[BitConverter]::ToInt32($b,24); $ch=[BitConverter]::ToInt16($b,22); $bpp=[BitConverter]::ToInt16($b,34) }; $dur=[int][Math]::Max(0, ($n - 44) / 32000); $sum=0.0; $cnt=0; for ($i=44; $i+1 -lt $n; $i+=4096) { $v=[int][BitConverter]::ToInt16($b,$i); if ($v -lt 0) { $v = -$v }; if ($v -gt $peak) { $peak=$v }; $sum += [double]$v*$v; $cnt++ }; if ($cnt -gt 0) { $rms=[int][Math]::Sqrt($sum/$cnt) } } catch {}",
+        // r59：逐秒音量剖面（前 30 秒）。用于判定“开头丢字”是录音头部数字静音（麦克风上电延迟/
+        // 被静音）还是转写丢字——头部各秒 RMS≈0 即为前者，正常听得到声音则为后者。
+        "$prof=''; try { $pw=[Math]::Min(30,[int][Math]::Floor((($n-44)/32000))); $pl=@(); for ($w=0; $w -lt $pw; $w++) { $a=44+$w*32000; $z=[Math]::Min($n,$a+32000); $s1=0.0; $c1=0; for ($j=$a; $j+1 -lt $z; $j+=64) { $v=[int][BitConverter]::ToInt16($b,$j); if ($v -lt 0) { $v = -$v }; $s1 += [double]$v*$v; $c1++ }; if ($c1 -gt 0) { $pl += [int][Math]::Sqrt($s1/$c1) } }; $prof = ($pl -join ',') } catch {}",
         // 计时拆解：exe_ms = sherpa 进程总耗时（模型加载 + 推理），pp_ms = 结果后处理耗时。
         // 若 exe_ms 远大于「录音秒数 / 官方 RTF(~0.12)」，说明瓶颈在模型加载（慢盘），靠缓存预热解决。
         "$exeMs = 0; try { if ($t0 -and $t1) { $exeMs = [int](($t1 - $t0).TotalMilliseconds) } } catch {}",
         "$ppMs = 0; try { if ($t1) { $ppMs = [int](([DateTime]::UtcNow - $t1).TotalMilliseconds) } } catch {}",
-        "$lvl = 'LEVEL|peak=' + $peak + ';rms=' + $rms + ';threads=' + $nth + ';sec=' + $dur + ';sr=' + $sr + ';ch=' + $ch + ';b=' + $bpp + ';exe_ms=' + $exeMs + ';pp_ms=' + $ppMs + [char]10",
+        "$lvl = 'LEVEL|peak=' + $peak + ';rms=' + $rms + ';threads=' + $nth + ';sec=' + $dur + ';sr=' + $sr + ';ch=' + $ch + ';b=' + $bpp + ';exe_ms=' + $exeMs + ';pp_ms=' + $ppMs + ';prof=' + $prof + [char]10",
         "if ($txt -and $txt.Trim().Length -gt 0) { [IO.File]::WriteAllText($res, $lvl + $txt.Trim(), (New-Object Text.UTF8Encoding($false))) } else { $tail=''; foreach ($lf in @($errf, $out)) { try { if (Test-Path -LiteralPath $lf) { $L=[IO.File]::ReadAllText($lf, [Text.Encoding]::UTF8); if ($L.Length -gt 900) { $L=$L.Substring($L.Length-900) }; if ($L.Trim()) { $tail += '[' + (Split-Path -Leaf $lf) + '] ' + $L } } } catch {} }; $m = 'ERR: Qwen 未产出文字（退出码=' + $ec + '）'; if ($err) { $m += '；' + $err }; if ($tail) { $m += '；日志末尾: ' + $tail }; [IO.File]::WriteAllText($res, $lvl + $m, (New-Object Text.UTF8Encoding($false))) }",
         "'DONE'"
       ];
@@ -9118,7 +9146,9 @@ exit 0
           const sec = Math.max(0, Math.round(total / 16000));
           if (sec !== this._lastNativeSecShown) {
             this._lastNativeSecShown = sec;
-            this.setStatus('正在录音·原生直写（构建' + BUILD_TAG + '）：已采 ' + sec + ' 秒音频，约每 25 秒出一段字…说完点击「停止转写」', 'ok');
+            const lvl = this._nativeLvl || 0;
+            const volTxt = lvl >= 12 ? ('音量 ' + lvl) : '音量 0（麦克风暂未出声，请检查是否静音/选错设备）';
+            this.setStatus('正在录音·原生直写（构建' + BUILD_TAG + '）：已采 ' + sec + ' 秒音频·' + volTxt + '，约每 25 秒出一段字…说完点击「停止转写」', lvl >= 12 ? 'ok' : 'error');
           }
         } catch (e) {}
       }
@@ -9224,7 +9254,7 @@ exit 0
               ((this._nativeOk && this._voskWav) ? '原生' : '浏览器') +
               ' 录音' + (lv.sec || '?') + 's 峰值' + (lv.peak || '?') + ' RMS' + (lv.rms || '?') +
               ' sr=' + (lv.sr || '?') + ' ch=' + (lv.ch || '?') + ' b=' + (lv.b || '?') +
-              ' exe=' + (lv.exe_ms || '?') + 'ms → ' + JSON.stringify(t));
+              ' exe=' + (lv.exe_ms || '?') + 'ms 逐秒音量=' + (lv.prof || '?') + ' → ' + JSON.stringify(t));
           } catch (e) {}
           const degenerate = !!(t && !/[\u4e00-\u9fff]/.test(t) && !/\s/.test(t) && t.length <= 20);
           if (t && !degenerate) {
@@ -9581,7 +9611,7 @@ exit 0
           try {
             console.info('[stt] 整段精转写 录音' + ((lv && lv.sec) || '?') + 's 峰值' + ((lv && lv.peak) || '?') +
               ' RMS' + ((lv && lv.rms) || '?') + ' sr=' + ((lv && lv.sr) || '?') + ' ch=' + ((lv && lv.ch) || '?') +
-              ' b=' + ((lv && lv.b) || '?') + ' exe=' + ((lv && lv.exe_ms) || '?') + 'ms → ' + JSON.stringify((txt || '').trim()));
+              ' b=' + ((lv && lv.b) || '?') + ' exe=' + ((lv && lv.exe_ms) || '?') + 'ms 逐秒音量=' + ((lv && lv.prof) || '?') + ' → ' + JSON.stringify((txt || '').trim()));
           } catch (e) {}
           const t = (txt || '').trim();
           // 退化：非空、非 ERR，但不含中文且是单个短 ASCII token（如 "language"）→ 不是有效转写
@@ -9792,6 +9822,26 @@ exit 0
       return !!(this._nativeOk && this._voskWav);
     },
 
+    /* r59：等到麦克风真正出过声（心跳 lvl≥阈值）再返回 true；超时返回 false。
+       阈值 12 对应 RMS：数字静音≈0，真实环境底噪通常≥十几。设备上电延迟（USB/蓝牙）
+       期间 lvl 恒为 0，此时绝不能提示“可以开始讲话”。 */
+    async _awaitFirstSound(maxMs) {
+      const t0 = Date.now();
+      let lastSec = -1;
+      while (Date.now() - t0 < maxMs) {
+        if (!this.listening) return false;
+        if ((this._nativeLvlMax || 0) >= 12) return true;
+        // 等待期间也持续给“已采 N 秒·音量”反馈，避免“正在确认”看起来卡住
+        const sec = Math.round((this._nativeBytes || 0) / 32000);
+        if (sec !== lastSec) {
+          lastSec = sec;
+          this.setStatus('正在录音（构建' + BUILD_TAG + '）：已采 ' + sec + ' 秒·音量 ' + (this._nativeLvl || 0) + '，正在确认麦克风声音…', 'ok');
+        }
+        await new Promise(r => setTimeout(r, 200));
+      }
+      return (this._nativeLvlMax || 0) >= 12;
+    },
+
     /* r51：长录音（党政会议约 1 小时）只能靠 C# 原生 waveIn 直写磁盘。
        浏览器兜底路径每次写盘都要新起一个 powershell.exe（冷启动 1~4 秒、串行），
        5 分钟就积压到 _pickFinalWav 的 240s 超时，且录音中不出文字。
@@ -9915,6 +9965,14 @@ exit 0
         }
         const mc = /(?:^|\s)cb=(\d+)/.exec(this._voskHb);
         if (mc) this._nativeCbs = parseInt(mc[1], 10) || 0;
+        // r59：心跳里的 lvl 是最近 2 秒的有效音量（RMS）。bytes>0 只证明回调在跑，
+        // lvl 才能证明设备真在拾音（0 附近=数字静音，多半是设备上电延迟/被静音）。
+        const ml = /(?:^|\s)lvl=(\d+)/.exec(this._voskHb);
+        if (ml) {
+          const v = parseInt(ml[1], 10) || 0;
+          this._nativeLvl = v;
+          if (v > (this._nativeLvlMax || 0)) this._nativeLvlMax = v;
+        }
         return;
       }
       if (msg.indexOf('vosk_wave_devs=') === 0) { this._voskWaveDevs = msg.slice('vosk_wave_devs='.length); return; }
