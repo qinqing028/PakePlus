@@ -8246,7 +8246,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
   const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r54';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r55';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -9232,7 +9232,7 @@ public static class FcVosk {
             byte[] tmp = new byte[n];
             Marshal.Copy(h.lpData, tmp, 0, n);
             lock (_wavLock) { _wav.Write(tmp, 0, n); try { _wav.Flush(); } catch {} }
-            // r50：RecordOnly 原生直写模式由前端按 75 秒窗口从 capture.wav 切片转写，
+            // r50：RecordOnly 原生直写模式由前端按 25 秒窗口从 capture.wav 切片转写，
             // 不再走 C# 侧逐句 SEG（否则双路转写并发、互相覆盖文字）。
             if (!RecordOnly) FeedPcm(tmp, n);
           } catch {}
@@ -10366,6 +10366,10 @@ exit 0
           ? "$nth = [int][Math]::Floor([Math]::Max(1, [Environment]::ProcessorCount / 2)); if ($nth -lt 1) { $nth = 1 }"
           // 整段精转写时录音已停止、系统空闲，吃满全部逻辑核加速推理（推理非主瓶颈，但能再压一截）
           : "$nth = [int][Math]::Max(1, [Environment]::ProcessorCount)"),
+        // Qwen3-ASR 模型上限 max_total_len=512（约 38 秒音频），超过会被截断、只吐 "language"。
+        // 这里把 > 25 秒的输入在 PowerShell 侧一次性切成 <= 25 秒片段，逐段喂 sherpa 再拼接；
+        // $wav 保留原始整段，供下方 LEVEL 诊断读真实时长/峰值/采样率。
+        "$qseg=@(); foreach ($w in @($wavs)) { $ql=0; try { $ql=(Get-Item -LiteralPath $w).Length } catch {}; $qts=[int][Math]::Max(0,($ql-44)/2); if ($qts -le 400000) { $qseg+=$w; continue }; try { $qb=[IO.File]::ReadAllBytes($w); $qh=New-Object byte[] 44; [Array]::Copy($qb,0,$qh,0,44); for ($qs=0; $qs -lt $qts; $qs+=400000) { $qe=[Math]::Min($qs+400000,$qts); $qt=($qe-$qs)*2; $qd=New-Object byte[] (44+$qt); [Array]::Copy($qh,0,$qd,0,44); [Array]::Copy([BitConverter]::GetBytes([int](36+$qt)),0,$qd,4,4); [Array]::Copy([BitConverter]::GetBytes([int]$qt),0,$qd,40,4); [Array]::Copy($qb,44+($qs*2),$qd,44,$qt); $qp=Join-Path $env:TEMP ('fc-stt-qseg-'+$qs+'-'+[IO.Path]::GetFileName($w)); [IO.File]::WriteAllBytes($qp,$qd); $qseg+=$qp } } catch { $qseg+=$w } }; if ($qseg.Count -gt 0) { $wavs=$qseg }",
         "if (-not (Test-Path -LiteralPath $exe)) { $err = '未找到 sherpa-onnx-offline.exe: ' + $exe } elseif (-not (Test-Path -LiteralPath $en)) { $err = '未找到模型文件: ' + $en } elseif (-not (Test-Path -LiteralPath $wav)) { $err = '未找到录音: ' + $wav } elseif ((New-Object IO.FileInfo($wav)).Length -lt 32044) { $ec = -97; $err = '录音不足 1 秒（实际约 ' + [int]((New-Object IO.FileInfo($wav)).Length / 32000) + ' 秒），已跳过转写' } else { $t0 = [DateTime]::UtcNow; try { $qa = @(('--qwen3-asr-conv-frontend=' + $cf), ('--qwen3-asr-encoder=' + $en), ('--qwen3-asr-decoder=' + $de), ('--qwen3-asr-tokenizer=' + $tk), '--qwen3-asr-max-new-tokens=512', ('--num-threads=' + $nth)); $qa += $wavs; $p = Start-Process -FilePath $exe -ArgumentList $qa -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $errf; if ($seg) { try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch {} }; $p.WaitForExit(); $ec = $p.ExitCode; $t1 = [DateTime]::UtcNow } catch { $err = $_.Exception.Message; $ec = -98 } }",
         "$txt = ''",
         "try { if (Test-Path -LiteralPath $out) { $sb = New-Object System.Text.StringBuilder; foreach ($ln in [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)) { $t = $ln.Trim(); if (-not $t) { continue }; if ($t -match '\\.wav:\\s*(.*)$') { $t = $matches[1].Trim() }; if (-not $t) { continue }; if ($t.StartsWith('{')) { $ok=$false; try { $o = $t | ConvertFrom-Json; if ($o.text) { [void]$sb.Append(([string]$o.text).Trim()) }; $ok=$true } catch {}; if ($ok) { continue } }; if ($t -match '^[0-9.]+ -- [0-9.]+:\\s*(.*)$') { [void]$sb.Append($matches[1].Trim()); continue }; if ($t -match '=') { continue }; if ($t -match '^(Creating|Recognizer|Started|Reading|VadModelConfig|OfflineRecognizerConfig)') { continue }; if ($t -match '[\\u4e00-\\u9fff]') { [void]$sb.Append($t) } }; $txt = $sb.ToString() } } catch {}",
@@ -10735,7 +10739,7 @@ exit 0
       const live = this._live;
       if (!live || !live.enabled || live.busy) return;
       if (!this.listening || !this._whisperExe) return;
-      // r50：原生直写模式——按固定 75 秒窗口从增长中的 capture.wav 切片转写，实时显示。
+      // r50：原生直写模式——按固定 25 秒窗口从增长中的 capture.wav 切片转写，实时显示。
       if (this._nativeOk && this._voskWav) { this._liveTickNative(live); return; }
       const inc = this._inc;
       if (!inc || inc.error) return;
@@ -10764,10 +10768,10 @@ exit 0
       }).catch(() => { live.busy = false; live.enabled = false; });
     },
 
-    /* 原生模式：心跳 bytes 是 capture.wav 已落盘的权威进度；攒够一个 75 秒窗口就转写并从
+    /* 原生模式：心跳 bytes 是 capture.wav 已落盘的权威进度；攒够一个 25 秒窗口就转写并从
        live.done 顺序推进（坐标即 capture.wav 的样本坐标，与浏览器时钟偏移无关）。 */
     _liveTickNative(live) {
-      const WINDOW = 16000 * 75;
+      const WINDOW = 16000 * 25;
       const total = Math.floor((this._nativeBytes || 0) / 2);
       const done = live.done;
       if (total - done < WINDOW) return;
@@ -10860,7 +10864,7 @@ exit 0
           const parsed = this._parseWhisperRaw(raw);
           const isErr = !!(parsed.txt && parsed.txt.indexOf('ERR:') === 0);
           // 「退出码=0 但没产出文字」= 该段是静音（Qwen 正常跑完），不是故障：
-          // 长会议（固定 75 秒窗口）里静音段很常见，必须跳过并继续，否则会卡死后续整段。
+          // 长会议（固定 25 秒窗口）里静音段很常见，必须跳过并继续，否则会卡死后续整段。
           const benignEmpty = isErr && /退出码=0/.test(parsed.txt) && !/未找到|录音不足/.test(parsed.txt);
           if (isErr && !benignEmpty) return false;
           const t = isErr ? '' : (parsed.txt || '').trim();
@@ -10977,12 +10981,12 @@ exit 0
       this._refineWithWhisper(wavPath);
     },
 
-    /* 原生收尾：从 live.done 起，按 75 秒窗口顺序补齐 [done,total]（done==0 时即整段分块）。
+    /* 原生收尾：从 live.done 起，按 25 秒窗口顺序补齐 [done,total]（done==0 时即整段分块）。
        每段切自 capture.wav 并立即转写、实时追加，长录音也不会一次性喂给 Qwen 被截断。 */
     async _finalizeNative(total, token) {
       const live = this._live;
       if (!live) return;
-      const WINDOW = 16000 * 75;
+      const WINDOW = 16000 * 25;
       const chunks = Math.max(1, Math.ceil(total / WINDOW));
       let idx = Math.floor(live.done / WINDOW);
       while (live.done < total - 16000 + 1) {
@@ -11209,7 +11213,7 @@ exit 0
         let txt = '', lv = null, attempt = 0;
         for (; attempt < 2; attempt++) {
           if (attempt > 0) this.setStatus('首次转写结果异常，正在重试（模型已加载，本次较快）…', '');
-          const rr = await this._withTimeout(this.invokePowerShell(this._whisperRunScript(wav)), 240000, null);
+          const rr = await this._withTimeout(this.invokePowerShell(this._whisperRunScript(wav)), 900000, null);
           if (rr === null) { this.setStatus('Qwen 转写超时（录音过长或模型过慢），请缩短录音后重试。', 'error'); return; }
           const raw = await this._readWhisperResult();
           if (token !== this._runToken) return;
