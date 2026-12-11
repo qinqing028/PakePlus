@@ -444,8 +444,8 @@ kbd{font-family:inherit;font-size:13px;background:#191f28;border:1px solid #2c35
 .stt-status.ok{color:#6ee7b7}
 .stt-status.error{color:#ffb4a6}
 .stt-modal textarea#stt-text:focus{border-color:var(--brand)}
-.stt-meta{display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--muted)}
-.stt-check{display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+.stt-meta{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;font-size:11.5px;color:var(--muted)}
+.stt-check{display:flex;align-items:center;gap:5px;cursor:pointer;user-select:none;white-space:nowrap;flex:0 0 auto}
 .stt-check input{accent-color:var(--brand)}
 .stt-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .stt-spacer{flex:1}
@@ -1833,8 +1833,8 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 .stt-status.ok { color: rgb(110, 231, 183); }
 .stt-status.error { color: rgb(255, 180, 166); }
 .stt-modal textarea#stt-text:focus { border-color: var(--brand); }
-.stt-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
-.stt-check { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+.stt-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; font-size: 11.5px; color: var(--muted); }
+.stt-check { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; white-space: nowrap; flex: 0 0 auto; }
 .stt-check input { accent-color: var(--brand); }
 .stt-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .stt-spacer { flex: 1 1 0%; }
@@ -3432,7 +3432,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       try {
         const ab = await file.arrayBuffer();
         const ctx = FC.audio.ensure();
-        buffer = await ctx.decodeAudioData(ab.slice(0));
+        buffer = await ctx.decodeAudioData(ab);
         duration = buffer.duration;
         peaks = FC.audio.peaks(buffer, 220);
       } catch (err) {
@@ -3697,6 +3697,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
   // 文本拆行缓存：按片段对象缓存，文本变化才重新拆（播放时避免每帧正则拆分与数组分配）
   const splitCache = new WeakMap();
   const subCache = new WeakMap();
+  const textLayoutCache = new WeakMap();
   // CanvasGradient 缓存：每个 text item（带 gradient 效果）只需创建一次 GPU 渐变对象，
   // 后续帧复用。key = context → itemId → CanvasGradient。WeakMap 让上下文被回收时缓存自动清除。
   const _gradCache = new WeakMap();
@@ -3707,7 +3708,6 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
   // 其他复用对象（避免高频临时分配）
   const _boundsTmp = {};
   const _apTmp = { enter: 1, exit: 1 };
-  const _outTmp = [];
 
   function splitFor(item, text) {
     const c = splitCache.get(item);
@@ -3879,15 +3879,27 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       ctx.font = font;
       if ('letterSpacing' in ctx) ctx.letterSpacing = (item.letterSpacing || 0) + 'px';
       const maxW = W * 0.9;
-      let lines = item.text ? splitFor(item, item.text) : [''];
-      lines = lines.map(l => wrapLine(ctx, l, maxW, item, font, maxW));
-      // out 复用：每帧前清空数组，避免 new 新数组
-      _outTmp.length = 0;
-      const out = _outTmp;
-      lines.forEach(group => { group.forEach(l => out.push(l)); });
+      const layoutKey = font + '|' + maxW + '|' + (item.letterSpacing || 0) + '|' + (item.text || '');
+      let layout = textLayoutCache.get(item);
+      if (!layout || layout.key !== layoutKey) {
+        const source = item.text ? splitFor(item, item.text) : [''];
+        const out = [];
+        let blockW = 10;
+        for (let i = 0; i < source.length; i++) {
+          const group = wrapLine(ctx, source[i], maxW, item, font, maxW);
+          for (let j = 0; j < group.length; j++) {
+            const line = group[j];
+            const width = ctx.measureText(line).width;
+            out.push(line);
+            if (width > blockW) blockW = width;
+          }
+        }
+        layout = { key: layoutKey, out, blockW };
+        textLayoutCache.set(item, layout);
+      }
+      const out = layout.out;
+      const blockW = layout.blockW;
       const lh = fontSize * (item.lineHeight || 1.3);
-      const widths = out.map(l => ctx.measureText(l).width);
-      const blockW = Math.max(10, ...widths);
       const blockH = lh * out.length;
       const cx = W * (item.x == null ? 50 : item.x) / 100 + anim.dx;
       const cy = H * (item.y == null ? 50 : item.y) / 100 + anim.dy;
@@ -4315,6 +4327,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     },
     syncMedia(t) {
       const now = t;
+      const clock = performance.now();
       // video / voice / audio clips
       for (let i = 0; i < MEDIA_TRACKS.length; i++) {
         const track = store.track(MEDIA_TRACKS[i]);
@@ -4336,13 +4349,13 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
               if (!this.startedMedia.has(key)) {
                 this.startedMedia.add(key);
                 try { el.currentTime = item.inPoint + (now - item.start); } catch (e) {}
-                el._fcStartAt = performance.now();
+                el._fcStartAt = clock;
                 const p = el.play();
                 if (p && p.catch) p.catch(() => {});
               } else {
                 const expected = item.inPoint + (now - item.start);
                 // 刚开始的 0.6 秒不追帧，避免媒体启动延迟把开头几个字跳掉
-                const elapsed = (performance.now() - (el._fcStartAt || 0)) / 1000;
+                const elapsed = (clock - (el._fcStartAt || 0)) / 1000;
                 if (elapsed > 0.6 && Math.abs(el.currentTime - expected) > 0.4) {
                   try { el.currentTime = expected; } catch (e) {}
                 }
@@ -4404,6 +4417,8 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     _rulerKey: '',
     _viewW: 0,
     _timeEl: null,
+    _clipEls: new Map(),
+    _selectedClipEl: null,
 
     init() {
       this.scroll = document.getElementById('timeline-scroll');
@@ -4416,6 +4431,9 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       this.playheadEl = document.getElementById('playhead');
       this.labels = document.getElementById('track-labels');
       this._timeEl = document.getElementById('time-current');
+      this._zoomEl = document.getElementById('timeline-zoom');
+      this._infoEl = document.getElementById('tl-info');
+      this._totalEl = document.getElementById('time-total');
       this._viewW = this.scroll.clientWidth;
       if (window.ResizeObserver) {
         new ResizeObserver(() => { this._viewW = this.scroll.clientWidth; }).observe(this.scroll);
@@ -4563,14 +4581,15 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       this.renderRuler(secs, pps, width);
       this.renderTracks(pps);
       this.updatePlayheadStyle();
-      document.getElementById('timeline-zoom').value = pps;
-      document.getElementById('tl-info').textContent = store.itemCount() + ' 个片段 · ' + u.fmtClock(store.duration());
-      document.getElementById('time-total').textContent = u.fmtClock(store.duration());
+      this._zoomEl.value = pps;
+      const total = u.fmtClock(store.duration());
+      this._infoEl.textContent = store.itemCount() + ' 个片段 · ' + total;
+      this._totalEl.textContent = total;
       this.renderSelection();
     },
     _sig() {
-      // 结构签名：各轨片段数 + 缩放级别，用于判断是否需要重建 DOM
-      return store.tracks.map(t => t.items.length).join(',') + '|' + store.zoom;
+      // 结构签名包含片段 id，载入同数量的另一工程时也会正确重建节点缓存
+      return store.tracks.map(t => t.id + ':' + t.items.map(i => i.id).join('.')).join('|') + '@' + store.zoom;
     },
     renderTracks(pps) {
       const sig = this._sig();
@@ -4578,14 +4597,12 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
         // 结构未变：只更新已有片段的位置/名称/时长，不重建 DOM
         store.tracks.forEach(track => {
           track.items.forEach(item => {
-            const el = this.tracks.querySelector(`.clip[data-id="${item.id}"]`);
+            const el = this._clipEls.get(item.id);
             if (!el) return;
             el.style.left = (item.start * pps) + 'px';
             el.style.width = Math.max(8, item.duration * pps) + 'px';
-            const tEl = el.querySelector('.clip-time');
-            if (tEl) tEl.textContent = u.fmtDur(item.duration);
-            const nEl = el.querySelector('.clip-name');
-            if (nEl) nEl.textContent = this.clipName(track, item);
+            el._fcTime.textContent = u.fmtDur(item.duration);
+            el._fcName.textContent = this.clipName(track, item);
           });
         });
         this.renderSelection();
@@ -4597,6 +4614,13 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
         return `<div class="track-row" data-track="${track.id}" style="width:${this.inner.style.width}">${clips}</div>`;
       }).join('');
       this.tracks.style.width = this.inner.style.width;
+      this._clipEls.clear();
+      this.tracks.querySelectorAll('.clip').forEach(el => {
+        el._fcTime = el.querySelector('.clip-time');
+        el._fcName = el.querySelector('.clip-name');
+        this._clipEls.set(el.dataset.id, el);
+      });
+      this._selectedClipEl = null;
       this.renderSelection();
     },
     renderRuler(secs, pps, width) {
@@ -4660,42 +4684,35 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     },
     renderSelection() {
       const sel = store.selection;
-      this.tracks.querySelectorAll('.clip.selected').forEach(el => {
-        if (!sel || el.dataset.id !== sel.itemId) el.classList.remove('selected');
-      });
-      if (sel) {
-        const el = this.tracks.querySelector(`.clip[data-id="${sel.itemId}"]`);
-        if (el) {
-          el.classList.add('selected');
-          // update immediately in case inspector changed things
-          const found = store.selected();
-          if (found) {
-            const pps = store.zoom;
-            el.style.left = (found.item.start * pps) + 'px';
-            el.style.width = Math.max(8, found.item.duration * pps) + 'px';
-          }
+      const el = sel ? this._clipEls.get(sel.itemId) : null;
+      if (this._selectedClipEl && this._selectedClipEl !== el) this._selectedClipEl.classList.remove('selected');
+      this._selectedClipEl = el || null;
+      if (el) {
+        el.classList.add('selected');
+        const found = store.selected();
+        if (found) {
+          const pps = store.zoom;
+          el.style.left = (found.item.start * pps) + 'px';
+          el.style.width = Math.max(8, found.item.duration * pps) + 'px';
         }
       }
     },
     updateClip(trackId, itemId) {
       const item = store.track(trackId) && store.track(trackId).items.find(i => i.id === itemId);
       if (!item) return;
-      const el = this.tracks.querySelector(`.clip[data-id="${itemId}"]`);
+      const el = this._clipEls.get(itemId);
       if (!el) { this.render(); return; }
       const pps = store.zoom;
       el.style.left = (item.start * pps) + 'px';
       el.style.width = Math.max(8, item.duration * pps) + 'px';
-      const t = el.querySelector('.clip-time');
-      if (t) t.textContent = u.fmtDur(item.duration);
-      const n = el.querySelector('.clip-name');
-      if (n) {
-        let name = item.name;
-        if (item.type === 'text') name = u.snippet(item.text || '文字', 16);
-        else if (item.type === 'subtitle') name = '字幕 · ' + u.snippet((item.lines && item.lines[0]) || '', 12);
-        n.textContent = name || '';
-      }
-      document.getElementById('tl-info').textContent = store.itemCount() + ' 个片段 · ' + u.fmtClock(store.duration());
-      document.getElementById('time-total').textContent = u.fmtClock(store.duration());
+      el._fcTime.textContent = u.fmtDur(item.duration);
+      let name = item.name;
+      if (item.type === 'text') name = u.snippet(item.text || '文字', 16);
+      else if (item.type === 'subtitle') name = '字幕 · ' + u.snippet((item.lines && item.lines[0]) || '', 12);
+      el._fcName.textContent = name || '';
+      const total = u.fmtClock(store.duration());
+      this._infoEl.textContent = store.itemCount() + ' 个片段 · ' + total;
+      this._totalEl.textContent = total;
       this.updatePlayheadStyle();
     },
     setPlayhead(t, fromBus) {
@@ -4794,9 +4811,8 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
         // live DOM update
         clipEl.style.left = (item.start * pps) + 'px';
         clipEl.style.width = Math.max(8, item.duration * pps) + 'px';
-        const tEl = clipEl.querySelector('.clip-time');
-        if (tEl) tEl.textContent = u.fmtDur(item.duration);
-        document.getElementById('time-total').textContent = u.fmtClock(store.duration());
+        clipEl._fcTime.textContent = u.fmtDur(item.duration);
+        this._totalEl.textContent = u.fmtClock(store.duration());
         this.updatePlayheadStyle();
       };
       const onMove = ev => apply(ev);
@@ -5753,6 +5769,10 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       this.blob = null;
       this._finished = false;
       this.startedMedia.clear();
+      this.frameInterval = 1000 / fps;
+      this._lastFrameTs = 0;
+      this._progressPct = -1;
+      this._progressTenth = -1;
 
       try { await audio.resume(); } catch (e) {}
       player.pause();
@@ -5838,6 +5858,12 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
     loop(ts) {
       if (!this.running) return;
+      // captureStream 已按输出帧率采样，无需以屏幕刷新率重复渲染同一输出帧
+      if (this._lastFrameTs && ts - this._lastFrameTs < this.frameInterval - 1) {
+        this.raf = requestAnimationFrame(this._loopBound);
+        return;
+      }
+      this._lastFrameTs = ts;
       const t = Math.min(this.duration, (performance.now() - this.t0) / 1000);
       this.drawFrame(t);
       this.syncAudio(t);
@@ -5859,26 +5885,30 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     },
 
     syncAudio(t) {
-      ['video', 'audio'].forEach(trackId => {
-        store.track(trackId).items.forEach(item => {
+      const trackIds = ['video', 'audio'];
+      const now = performance.now();
+      for (let i = 0; i < trackIds.length; i++) {
+        const items = store.track(trackIds[i]).items;
+        for (let j = 0; j < items.length; j++) {
+          const item = items[j];
           const asset = store.asset(item.assetId);
-          if (!asset || !asset.el) return;
+          if (!asset || !asset.el) continue;
           const el = asset.el;
           const active = t >= item.start && t < item.start + item.duration;
-          const gain = audio.ensureMedia(el);
           if (active) {
+            const gain = audio.ensureMedia(el);
             const vol = Math.max(0, Math.min(5, item.volume == null ? 1 : item.volume)) *
               this.fadeFactor(item, t) * (item.muted ? 0 : 1);
             if (gain) gain.gain.value = vol;
             if (!this.startedMedia.has(item.id)) {
               this.startedMedia.add(item.id);
               try { el.currentTime = item.inPoint + Math.max(0, t - item.start); } catch (e) {}
-              el._fcStartAt = performance.now();
+              el._fcStartAt = now;
               const p = el.play();
               if (p && p.catch) p.catch(() => {});
             } else {
               const expected = item.inPoint + (t - item.start);
-              const elapsed = (performance.now() - (el._fcStartAt || 0)) / 1000;
+              const elapsed = (now - (el._fcStartAt || 0)) / 1000;
               if (elapsed > 0.6 && Math.abs(el.currentTime - expected) > 0.35) {
                 try { el.currentTime = expected; } catch (e) {}
               }
@@ -5886,19 +5916,27 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
           } else if (this.startedMedia.has(item.id)) {
             this.startedMedia.delete(item.id);
             try { el.pause(); } catch (e) {}
+            const gain = audio.ensureMedia(el);
             if (gain) gain.gain.value = 0;
           }
-        });
-      });
+        }
+      }
     },
 
     updateProgress(t) {
       const pct = Math.round((t / Math.max(0.01, this.duration)) * 100);
-      if (this.els.pct) this.els.pct.textContent = pct + '%';
-      if (this.els.fill) this.els.fill.style.width = pct + '%';
-      if (this.els.circle) this.els.circle.style.strokeDashoffset = String(326.7 * (1 - pct / 100));
-      if (this.els.detail) this.els.detail.textContent = t.toFixed(1) + ' 秒 / ' + this.duration.toFixed(1) + ' 秒';
-      if (this.els.title && pct > 3) this.els.title.textContent = '正在合成画面与声音…';
+      if (pct !== this._progressPct) {
+        this._progressPct = pct;
+        if (this.els.pct) this.els.pct.textContent = pct + '%';
+        if (this.els.fill) this.els.fill.style.width = pct + '%';
+        if (this.els.circle) this.els.circle.style.strokeDashoffset = String(326.7 * (1 - pct / 100));
+        if (this.els.title && pct > 3) this.els.title.textContent = '正在合成画面与声音…';
+      }
+      const tenth = Math.floor(t * 10);
+      if (this.els.detail && tenth !== this._progressTenth) {
+        this._progressTenth = tenth;
+        this.els.detail.textContent = (tenth / 10).toFixed(1) + ' 秒 / ' + this.duration.toFixed(1) + ' 秒';
+      }
     },
 
     stopAudio() {
@@ -8098,7 +8136,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       const engine = opt.engine === 'winrt' ? 'winrt' : 'sapi';
       return [
         "$ErrorActionPreference = 'Stop'",
-        "$text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.text) + "'))",
+        // 文本从临时文件读取（base64），不再内嵌进命令行：内嵌时命令行长度随文本膨胀，
+        // 中文约 280 字就突破 Windows 8191 字符上限。走文件后命令行长度固定。
+        "$b64file = Join-Path $env:TEMP '" + opt.textFile + "'",
+        "$text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(([System.IO.File]::ReadAllText($b64file) -replace '\\s', '')))",
+        "Remove-Item $b64file -Force -ErrorAction SilentlyContinue",
         "$voiceId = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.voiceId) + "'))",
         "$name = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + u.utf8ToBase64(opt.name) + "'))",
         "$path = Join-Path $env:TEMP $name",
@@ -8135,6 +8177,27 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         "Remove-Item $path -Force -ErrorAction SilentlyContinue",
         "[Convert]::ToBase64String($bytes)"
       ].join('\n');
+    },
+
+    /* 长文本先分片写入临时 base64 文件，再由 synthScript 读取。
+       每片 2400 个 base64 字符，整条命令行约 7k 字符，稳定低于 8191 上限。 */
+    async _writeTextFile(text, fileName) {
+      const b64 = u.utf8ToBase64(text || '');
+      const CHUNK = 2400;
+      if (!b64.length) {
+        await this.runPowerShell("$p = Join-Path $env:TEMP '" + fileName + "'\n[void][System.IO.File]::WriteAllText($p, '')");
+        return;
+      }
+      for (let i = 0; i < b64.length; i += CHUNK) {
+        const part = b64.slice(i, i + CHUNK);
+        const script = [
+          "$ErrorActionPreference = 'Stop'",
+          "$p = Join-Path $env:TEMP '" + fileName + "'",
+          i === 0 ? "if (Test-Path $p) { Remove-Item $p -Force }" : '',
+          "[void][System.IO.File]::AppendAllText($p, '" + part + "')"
+        ].filter(Boolean).join('\n');
+        await this.runPowerShell(script);
+      }
     },
 
     renderVoices() {
@@ -8225,7 +8288,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       const engine = meta.engine === 'winrt' ? 'winrt' : 'sapi';
       const rate = Number($('tts-rate').value);
       const volume = Number($('tts-volume').value);
-      const name = 'FC-TTS-' + Date.now() + '.wav';
+      const ts = Date.now();
+      const name = 'FC-TTS-' + ts + '.wav';
+      const textFile = 'FC-TTS-' + ts + '.b64';
 
       this.busy = true;
       this.syncButton();
@@ -8236,8 +8301,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       const t0 = performance.now();
 
       try {
+        this.setStatus('正在提交文本（' + text.length + ' 字）…');
+        await this._writeTextFile(text, textFile);
+        this.setStatus('正在调用 Windows 语音包，请稍候…');
         const out = await this.runPowerShell(this.synthScript({
-          text, voiceId, name, engine,
+          textFile, voiceId, name, engine,
           sapiRate: rate,
           sapiVolume: Math.round(volume * 100),
           winrtRate: Math.max(0.5, Math.min(6, 1 + rate * 0.06)),
@@ -8330,31 +8398,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
 </script>
 <script>
-/* 四川专用视频线编 — 语音转文字（实时语音识别）
- *
- * 识别方案（离线优先，与「文字配音」使用同一套 Windows 系统本地语音引擎）：
- *   1. 打包版（PakePlus / Tauri）：调用 Windows 自带离线语音识别引擎，完全本地、不联网。
- *      优先现代引擎 Windows.Media.SpeechRecognition（WinRT，准确率高）；
- *      若本机缺少 WinMetadata（如精简系统缺 Windows.winmd），自动降级到
- *      System.Speech.Recognition.SpeechRecognitionEngine（SAPI5，zh-CN）。
- *   2. 浏览器网页版：退回到浏览器内置 Web Speech API（多数 Chromium 构建走云端，需联网）。
- *
- * 【关键架构：长驻进程 + 文件桥实时流式输出】
- *   启动一个常驻 PowerShell 识别进程，每识别完一句就立刻写入
- *   %TEMP%\fc-stt-out.txt；前端以自适应间隔轮询该文件，把新句子实时追加到文本框。
- *
- * 【SAPI 为何用同步 Recognize() 循环，而不用事件 -Action】
- *   旧实现用 Register-ObjectEvent -Action 订阅 SpeechRecognized 事件。但在被
- *   run_command 重定向了 stdout/stderr 的非交互 PowerShell 进程里，事件泵可能不工作，
- *   表现为“显示正在聆听、却一个字都不出”。同步 Recognize() 每句阻塞返回，不依赖事件泵，
- *   稳定可靠；配合 InitialSilenceTimeout 定期让出以检查停止标志。
- *
- * 【设备不匹配诊断】
- *   录像通过 fc.recAudioDevice 取指定设备；SAPI 取 Windows“默认录音设备”。
- *   两者若不是同一个（如录像用耳机麦、默认是笔记本麦），就会出现“录像有声音、转写无字”。
- *   worker 启动时把默认设备名写入 DBG 行；前端若 15 秒仍无字，据此提示用户核对。
- *
- * 与「录像」联动：开始录像时若勾选了「录像时自动转写」，自动启动；结束录像自动停止。
+/* 四川专用视频线编 — 语音转文字
+ * 桌面版：getUserMedia/系统环回 → 16k 单声道内存 PCM → Qwen3-ASR 25 秒窗口离线转写。
+ * 可选本机 HTTP 写盘桥同步镜像 capture.wav；桥不可用时直接从内存切片，互不影响。
+ * 浏览器网页版退回 Web Speech API（需联网）。录像可勾选自动开始/停止转写。
  */
 (function () {
   const FC = window.FC, u = FC.u, store = FC.store;
@@ -8365,8 +8412,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r64';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r67';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8417,7 +8463,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _recDurSec: 0,             // 最近一次整段转写的录音秒数（LEVEL|sec），用于无分段时估算时间戳
     _warmPromise: null,
     _dllReady: false,
-    _namesCache: null,
     _segQueue: [],
     _segRunning: false,
     _segDone: 0,
@@ -8450,23 +8495,12 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _voskWaveFail: '',          // 原生 waveInOpen 失败码（RecordOnly 下仍保持常驻，靠浏览器兜底）
     _voskWaveDevs: '',          // 系统录音设备数（来自 waveInGetNumDevs，定位“找不到麦”）
     _voskWaveUsed: '',          // 实际成功打开的录音设备（MAPPER 或设备号）
-    _nativeModeWarned: false,   // r51：是否已告警“原生未激活”（避免重复 toast）
     _nativeCbs: 0,              // C# 数据回调次数（心跳 cb=N；0=驱动的数据回调从未触发→抢麦/异常）
     _micStartTs: 0,             // 浏览器麦克风开始采样的时刻（“无数据”告警以此计时，避免原生模式误报）
     _feedNoDataWarned: false,
     _feedUrl: null,            // 最佳努力 POST 给 C# 的地址；为空则不 POST（断句完全在浏览器侧）
     _feedWatchdog: null,       // 定时器：每秒尝试 resume 被挂起的 AudioContext
-    _inc: null,                // 「边录边存」：录音期间实时写入磁盘的分片队列（停止时只需一次合并）
-    _live: null,               // 「边说边转」：按静音切块、复用磁盘分片做分段预转写并实时显示
-    // ---- 浏览器侧 VAD 断句（镜像 C# FeedPcm，不再依赖本机 HTTP 能否送达） ----
-    _vadBuf: null,             // 当前句累积的 Int16Array 块
-    _vadSamples: 0,            // 当前句采样数
-    _vadPre: null,             // 静音期 preroll 环形缓冲（避免吞词头）
-    _vadPreSamples: 0,
-    _vadSpeech: false,
-    _vadSilenceMs: 0,
-    _vadSegSeq: 0,
-    _vadWritePromise: null,    // 串行化分段文件落盘，保证序号与入队顺序
+    _live: null,               // 「边说边转」：固定 25 秒窗口预转写并实时显示
     _devList: '',
     _devSwitch: '',
     _hintShown: false,
@@ -8731,27 +8765,9 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
 
     /* ---------- 生成 PowerShell 脚本 ---------- */
 
-    /* 恢复被切换的默认录音设备：worker 把切换前的默认设备 id 落盘到 fc-stt-prevdev.txt，
-       停止/异常退出时据此恢复，防止强杀绕过 worker 内的恢复逻辑导致默认设备被留在错误输入上。 */
-    _restoreDevScript() {
-      const dll = this._cacheNames().dll;
-      return `
-$prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
-if (Test-Path -LiteralPath $prevf) {
-  $prev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
-  if ($prev) {
-    try { Add-Type -Path (Join-Path $env:TEMP '${dll}.dll') } catch {}
-    try { [FcAudio]::RestoreDefault($prev) } catch {}
-  }
-  Remove-Item -LiteralPath $prevf -Force -ErrorAction SilentlyContinue
-}
-`;
-    },
-
-    /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险。
-       先恢复被切换的默认录音设备，避免强杀绕过 worker 内恢复逻辑。 */
+    /* 停止：创建标志文件（让循环优雅退出）并按 PID 强杀（即时停止），双保险。 */
     _stopScript() {
-      return this._restoreDevScript() + `
+      return `
 '' | Set-Content -LiteralPath (Join-Path $env:TEMP 'fc-stt.stop') -Encoding ASCII -ErrorAction SilentlyContinue
 $pidf = Join-Path $env:TEMP 'fc-stt.pid'
 if (Test-Path -LiteralPath $pidf) {
@@ -8779,189 +8795,6 @@ try {
   if (${n} -lt $all.Length) { $all[${n}..($all.Length - 1)] -join [string][char]10 }
 } catch {}
 `;
-    },
-
-    _csharpSource() {
-      return [
-        'using System;',
-        'using System.IO;',
-        'using System.Text;',
-        'using System.Runtime.InteropServices;',
-        'using Windows.Foundation;',
-        'using Windows.Devices.Enumeration;',
-        'using Windows.Media.Devices;',
-        'using Windows.Globalization;',
-        'using Windows.Media.SpeechRecognition;',
-        'using Microsoft.Win32;',
-        '',
-        '/* FcAudio: switch/restore Windows default capture device (undocumented IPolicyConfig COM).',
-        '   Aligns STT input with the recorder device so the user own mic is recognized. */',
-        'public static class FcAudio {',
-        '  [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
-        '  interface IPolicyConfig {',
-        '    int GetMixFormat(string a, out IntPtr b);',
-        '    int GetDeviceFormat(string a, int b, out IntPtr c);',
-        '    int ResetDeviceFormat(string a);',
-        '    int SetDeviceFormat(string a, IntPtr b, IntPtr c);',
-        '    int GetProcessingPeriod(string a, int b, out long c, out long d);',
-        '    int SetProcessingPeriod(string a, long b);',
-        '    int GetShareMode(string a, out int b);',
-        '    int SetShareMode(string a, int b);',
-        '    int GetPropertyValue(string a, IntPtr b, out IntPtr c);',
-        '    int SetPropertyValue(string a, IntPtr b, IntPtr c);',
-        '    int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string a, int b);',
-        '    int SetEndpointVisibility(string a, int b);',
-        '  }',
-        '  [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]',
-        '  class PolicyConfigClient {}',
-        '',
-        '  public static string ListCapture() {',
-        '    try {',
-        '      var list = FcStt.WaitOp(DeviceInformation.FindAllAsync(DeviceClass.AudioCapture), 6000);',
-        '      if (list == null) return "(enum_timeout)";',
-        '      var sb = new StringBuilder();',
-        '      foreach (var d in list) { sb.Append(d.Name).Append("|"); }',
-        '      return sb.ToString();',
-        '    } catch (Exception ex) { return "(enum_err) " + ex.Message; }',
-        '  }',
-        '  public static string GetDefaultCaptureId() {',
-        '    try { return MediaDevice.GetDefaultAudioCaptureId(AudioDeviceRole.Default); }',
-        '    catch { return ""; }',
-        '  }',
-        '  public static string SetDefaultByName(string name) {',
-        '    if (string.IsNullOrEmpty(name)) return "no_target";',
-        '    try {',
-        '      var list = FcStt.WaitOp(DeviceInformation.FindAllAsync(DeviceClass.AudioCapture), 6000);',
-        '      if (list == null) return "enum_timeout";',
-        '      string targetId = null;',
-        '      foreach (var d in list) {',
-        '        if (string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)) { targetId = d.Id; break; }',
-        '      }',
-        '      if (targetId == null) return "not_found";',
-        '      var client = new PolicyConfigClient();',
-        '      var policy = (IPolicyConfig)client;',
-        '      int last = 0;',
-        '      for (int r = 0; r <= 2; r++) { last = policy.SetDefaultEndpoint(targetId, r); }',
-        '      return (last == 0) ? "ok" : ("hr_" + last);',
-        '    } catch (Exception ex) { return "err:" + ex.Message; }',
-        '  }',
-        '  public static void RestoreDefault(string id) {',
-        '    if (string.IsNullOrEmpty(id)) return;',
-        '    try {',
-        '      var client = new PolicyConfigClient();',
-        '      var policy = (IPolicyConfig)client;',
-        '      for (int r = 0; r <= 2; r++) { try { policy.SetDefaultEndpoint(id, r); } catch {} }',
-        '    } catch {}',
-        '  }',
-        '}',
-        '',
-        'public static class FcStt {',
-        '  static string Unwrap(Exception ex) {',
-        '    while ((ex is AggregateException) && ex.InnerException != null) ex = ex.InnerException;',
-        '    string hr = "";',
-        '    try { hr = " [0x" + unchecked((uint)ex.HResult).ToString("X8") + "]"; } catch {}',
-        '    return ex.GetType().FullName + hr + ": " + ex.Message;',
-        '  }',
-        '  /* Wait a WinRT IAsyncOperation without System.Runtime.WindowsRuntime (AsTask needs the',
-        '     umbrella "Windows" winmd, which is absent on many machines). Poll Status instead. */',
-        '  public static T WaitOp<T>(IAsyncOperation<T> op, int ms) where T : class {',
-        '    try {',
-        '      int w = 0;',
-        '      while (op.Status == AsyncStatus.Started && w < ms) { System.Threading.Thread.Sleep(50); w += 50; }',
-        '      if (op.Status == AsyncStatus.Completed) return op.GetResults();',
-        '      if (op.Status == AsyncStatus.Error) { throw op.ErrorCode; }  // 重新抛出真实异常（带 HRESULT），不再吞掉',
-        '      try { op.Cancel(); } catch {}',
-        '    } catch (Exception wex) { throw wex; }',
-        '    return null;',
-        '  }',
-        '  /* WinRT SpeechRecognizer requires the speech privacy policy to be accepted first.',
-        '     Non-packaged desktop apps never get the consent dialog, so accept it directly. */',
-        '  static void AcceptSpeechPrivacy() {',
-        '    string[] keys = new string[] {',
-        '      @"Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy",',
-        '      @"SOFTWARE\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy"',
-        '    };',
-        '    foreach (string key in keys) {',
-        '      try { using (RegistryKey k = Registry.CurrentUser.CreateSubKey(key)) { if (k != null) k.SetValue("HasAccepted", 1, RegistryValueKind.DWord); } } catch {}',
-        '      try { using (RegistryKey k = Registry.LocalMachine.CreateSubKey(key)) { if (k != null) k.SetValue("HasAccepted", 1, RegistryValueKind.DWord); } } catch {}',
-        '    }',
-        '  }',
-        '  public static string Run(string outFile, string stopFile, string deviceName) {',
-        '    UTF8Encoding enc = new UTF8Encoding(false);',
-        '    AcceptSpeechPrivacy();',
-        '    try { File.AppendAllText(outFile, "DBG:privacy_accepted=1\\n", enc); } catch {}',
-        '    try { File.AppendAllText(outFile, "DBG:devices=" + FcAudio.ListCapture() + "\\n", enc); } catch {}',
-        '    try {',
-        '      string pf = Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt");',
-        '      if (File.Exists(pf)) { string old = File.ReadAllText(pf); if (!string.IsNullOrEmpty(old)) FcAudio.RestoreDefault(old); }',
-        '    } catch {}',
-        '    string prev = FcAudio.GetDefaultCaptureId();',
-        '    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt"), prev ?? "", enc); } catch {}',
-        '    if (!string.IsNullOrEmpty(deviceName)) {',
-        '      string r = FcAudio.SetDefaultByName(deviceName);',
-        '      try { File.AppendAllText(outFile, "DBG:device_switch=" + r + "\\n", enc); } catch {}',
-        '      System.Threading.Thread.Sleep(500);',
-        '    }',
-        '    try {',
-        '      var sup = new StringBuilder();',
-        '      string zh = null;',
-        '      foreach (var l in SpeechRecognizer.SupportedTopicLanguages) {',
-        '        if (sup.Length > 0) sup.Append("|");',
-        '        sup.Append(l.LanguageTag);',
-        '        if (zh == null && l.LanguageTag.StartsWith("zh", StringComparison.OrdinalIgnoreCase)) zh = l.LanguageTag;',
-        '      }',
-        '      try { File.AppendAllText(outFile, "DBG:modern_langs=" + sup.ToString() + "\\n", enc); } catch {}',
-        '      if (zh == null) { try { File.AppendAllText(outFile, "DBG:no_zh_recognizer=1\\n", enc); } catch {} }',
-        '      string[] tags = new string[] { zh, "" };',
-        '      for (int i = 0; i < tags.Length; i++) {',
-        '        SpeechRecognizer rec = null;',
-        '        try {',
-        '          rec = (tags[i] != null && tags[i].Length > 0) ? new SpeechRecognizer(new Language(tags[i])) : new SpeechRecognizer();',
-        '          try { File.AppendAllText(outFile, "DBG:modern_rec_lang=" + (rec.CurrentLanguage != null ? rec.CurrentLanguage.LanguageTag : "(null)") + "\\n", enc); } catch {}',
-        '          rec.Constraints.Add(new SpeechRecognitionTopicConstraint(SpeechRecognitionScenario.Dictation, "dict"));',
-        '          var cr = WaitOp(rec.CompileConstraintsAsync(), 8000);',
-        '          if (cr == null || cr.Status != SpeechRecognitionResultStatus.Success) {',
-        '            try { File.AppendAllText(outFile, "DBG:modern_compile=" + (cr == null ? "timeout" : cr.Status.ToString()) + "\\n", enc); } catch {}',
-        '            if (rec != null) rec.Dispose();',
-        '            continue;',
-        '          }',
-        '          int recErr = 0;',
-        '          bool gaveUp = false;',
-        '          while (!File.Exists(stopFile) && Alive()) {',
-        '            string txt = null;',
-        '            try {',
-        '              var rr = WaitOp(rec.RecognizeAsync(), 7000);',
-        '              if (rr != null) txt = rr.Text;',
-        '              recErr = 0;',
-        '            } catch (Exception ex) {',
-        '              recErr++;',
-        '              try { File.AppendAllText(outFile, "DBG:modern_rec_err=" + Unwrap(ex) + "\\n", enc); } catch {}',
-        '              if (recErr >= 3) {',
-        '                try { File.AppendAllText(outFile, "DBG:modern_rec_giveup=1\\n", enc); } catch {}',
-        '                gaveUp = true;',
-        '                break;',
-        '              }',
-        '              continue;',
-        '            }',
-        '            if (!string.IsNullOrEmpty(txt)) {',
-        '              try { File.AppendAllText(outFile, txt + "\\n", enc); } catch {}',
-        '            }',
-        '          }',
-        '          if (rec != null) { try { rec.Dispose(); } catch {} }',
-        '          if (!gaveUp) return "ok";',
-        '        } catch (Exception ex) {',
-        '          try { File.AppendAllText(outFile, "ERR:[r37] " + Unwrap(ex) + "\\n", enc); } catch {}',
-        '          if (rec != null) { try { rec.Dispose(); } catch {} }',
-        '        }',
-        '      }',
-        '      return "fail";',
-        '    } finally {',
-        '      FcAudio.RestoreDefault(prev);',
-        '      try { File.Delete(Path.Combine(Path.GetTempPath(), "fc-stt-prevdev.txt")); } catch {}',
-        '    }',
-        '  }',
-        '}'
-      ].join('\n');
     },
 
     /* Vosk 离线神经识别用的 C#（P/Invoke libvosk.dll + winmm waveIn 采集 16k 单声道）。
@@ -9587,15 +9420,9 @@ public static class FcVosk {
 }`;
     },
 
-    /* 编译缓存文件名：只由 C# 源码内容决定。源码不变则复用已编译 DLL，
-       跨版本（r37→r38…）不再重复编译，显著加快“开始转写”的启动。 */
+    /* Vosk 编译缓存文件名：只由 Vosk C# 源码内容决定。源码不变则复用已编译 DLL。 */
     _cacheNames() {
-      if (!this._namesCache) {
-        const m = 'fc-stt-' + fnv1a(this._csharpSource());
-        const v = 'fc-stt-vosk-' + fnv1a(this._voskCsharpSource());
-        this._namesCache = { dll: m, voskDll: v };
-      }
-      return this._namesCache;
+      return { voskDll: 'fc-stt-vosk-' + fnv1a(this._voskCsharpSource()) };
     },
 
     /* 预热脚本：在应用空闲时先把录音用 C# 组件编译好（只编译一次）。
@@ -9643,30 +9470,20 @@ if (Test-Path -LiteralPath $vDll) { 'OK' } else { 'NO' }
       return this._warmPromise;
     },
 
-    /* 长驻识别进程脚本：
-       - 启动时自清理（杀上一轮孤儿进程、清空输出文件）→ 省去前端额外一次 PS 调用，启动更快
-       - 现代引擎失败过则写标记文件，下次直接跳过，避免重复 csc 编译拖慢启动
-       - 先尝试现代引擎（找到 Windows.Media.winmd 才尝试），失败自动降级 SAPI
-       - SAPI 用同步 Recognize() 循环（不依赖事件泵），并输出 DBG 诊断行
-       行协议：ENG:<engine> / ERR:<msg>（致命）/ DBG:<msg>（诊断，不进文本）/ 正常句子 */
-    _workerScript(devB64, streamPort) {
-      const cs = this._csharpSource();
+    /* 长驻 HTTP 写盘桥进程脚本：启动时自清理，编译并复用 Vosk C# DLL，
+       仅以 RecordOnly 模式接收浏览器 PCM。
+       行协议：ENG:<engine> / ERR:<msg>（致命）/ DBG:<msg>（诊断，不进文本）。 */
+    _workerScript(streamPort) {
       const vcs = this._voskCsharpSource();
       const nm = this._cacheNames();
       const sp = (streamPort ? String(streamPort) : '0');
-      const d = devB64 || '';
       return `
 $ErrorActionPreference = 'Stop'
 $script:out  = Join-Path $env:TEMP 'fc-stt-out.txt'
 $script:stop = Join-Path $env:TEMP 'fc-stt.stop'
 $pidf        = Join-Path $env:TEMP 'fc-stt.pid'
-$failFlag    = Join-Path $env:TEMP '${nm.dll}-failed.flag'
-$script:dllPath = Join-Path $env:TEMP '${nm.dll}.dll'
-$devB64      = '${d}'
 $nl          = [string][char]10
 $utf8        = New-Object System.Text.UTF8Encoding($false)
-$targetDev   = ''
-if ($devB64) { try { $targetDev = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($devB64)) } catch {} }
 
 # ---- self-clean: kill orphan, clear output/stop files ----
 if (Test-Path -LiteralPath $pidf) {
@@ -9683,142 +9500,8 @@ function emit($s) {
   try { [System.IO.File]::AppendAllText($script:out, ([string]$s + $nl), $utf8) } catch {}
 }
 
-# ---- probe WinMetadata ----
-$wmDir = Join-Path $env:WINDIR 'System32\\WinMetadata'
-$wmAll = @()
-if (Test-Path -LiteralPath $wmDir) { $wmAll = @(Get-ChildItem -LiteralPath $wmDir -Filter '*.winmd' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
-$found = @($wmAll | ForEach-Object { [System.IO.Path]::GetFileName($_) })
-emit ('DBG:winmd=' + $(if ($found.Count -eq 0) { '(none)' } else { $found -join ',' }))
-emit ('DBG:target_device=' + $(if ($targetDev) { $targetDev } else { '(none)' }))
-# PakePlus/Tauri 打包出的是【非打包】Win32 桌面应用，而 Windows.Media.SpeechRecognition
-# 要求应用具有 MSIX 包身份（packaged 或 packaged-with-external-location），否则每次
-# RecognizeAsync 都抛 InvalidOperationException。因此现代引擎路径对本打包方式永远不可用，
-# 直接走 SAPI（System.Speech）——它已确认在本机装有 zh-CN，且非打包应用可用。
-$useModern = $false
-# 仅 Whisper 模式：只采集音频写 WAV，不做任何在线/离线识别；停止后由前端调用 Whisper 转写。
-$recordOnly = 1
-
-# 接受 WinRT 语音隐私政策：非打包桌面应用不会弹同意框，必须写注册表，否则识别时报
-# "The speech privacy policy was not accepted prior to attempting a speech recognition."
-$privKeys = @(
-  'HKCU:\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy',
-  'HKLM:\\SOFTWARE\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy'
-)
-foreach ($pk in $privKeys) {
-  try { New-Item -Path $pk -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty -Path $pk -Name HasAccepted -Value 1 -Type DWord -ErrorAction SilentlyContinue } catch {}
-}
-$privVal = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy' -Name HasAccepted -ErrorAction SilentlyContinue).HasAccepted
-emit ('DBG:privacy_reg=' + $(if ($null -eq $privVal) { '(not_set)' } else { $privVal }))
-
-# ---- 麦克风隐私：桌面应用麦克风访问是否被系统设置拒绝 ----
-# 常见坑：WebView2 的 getUserMedia 能用（走浏览器权限），但 SAPI 是桌面应用，
-# 若「设置 → 隐私和安全性 → 麦克风 → 允许桌面应用访问麦克风」被关，SAPI 收不到任何声音。
-$micConsent = '(not_set)'
+# ---- Vosk RecordOnly HTTP 写盘桥（编译缓存复用） ----
 try {
-  $micKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone'
-  $mv = (Get-ItemProperty -LiteralPath $micKey -Name Value -ErrorAction SilentlyContinue).Value
-  if ($mv) { $micConsent = $mv }
-} catch {}
-emit ('DBG:mic_consent=' + $micConsent)
-
-$script:prevDev = ''
-
-if ($useModern) {
-  try {
-    $dll = $script:dllPath
-    if (-not (Test-Path -LiteralPath $dll)) {
-      $csPath = Join-Path $env:TEMP '${nm.dll}.cs'
-      $src = @'
-${cs}
-'@
-      [System.IO.File]::WriteAllText($csPath, $src, $utf8)
-      $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
-      if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe' }
-      if (-not (Test-Path $csc)) { throw 'csc.exe not found' }
-      $umbrella = Join-Path $wmDir 'Windows.winmd'
-      if (Test-Path -LiteralPath $umbrella) { $wmRefs = @($umbrella) } else { $wmRefs = $wmAll }
-      $refs = $wmRefs
-      function Resolve-Ref([string]$name) {
-        $cands = @()
-        $gac = Join-Path $env:WINDIR ('Microsoft.NET/assembly/GAC_MSIL/' + $name)
-        if (Test-Path $gac) { $cands += @(Get-ChildItem -Path $gac -Recurse -Filter ($name + '.dll') -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
-        foreach ($dd in @('Microsoft.NET/Framework64/v4.0.30319/Facades', 'Microsoft.NET/Framework/v4.0.30319/Facades', 'Microsoft.NET/Framework64/v4.0.30319', 'Microsoft.NET/Framework/v4.0.30319')) {
-          $p = Join-Path $env:WINDIR ($dd + '/' + $name + '.dll')
-          if (Test-Path $p) { $cands += $p }
-        }
-        return ($cands | Select-Object -First 1)
-      }
-      $allArgs = @('/nologo','/target:library','/platform:anycpu')
-      $allArgs += ('/out:' + $dll)
-      foreach ($r in $refs) { $allArgs += ('/reference:' + $r) }
-      $allArgs += $csPath
-      $cscExit = -1
-      $cout = ''
-      for ($attempt = 0; $attempt -lt 6; $attempt++) {
-        $quoted = @()
-        foreach ($a in $allArgs) { $quoted += ('"' + $a + '"') }
-        $argStr = $quoted -join ' '
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $csc
-        $psi.Arguments = $argStr
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $co = $p.StandardOutput.ReadToEnd()
-        $ce = $p.StandardError.ReadToEnd()
-        $p.WaitForExit()
-        $cscExit = $p.ExitCode
-        $cout = ($co + ' ' + $ce).Trim()
-        if ($cscExit -eq 0) { break }
-        $missing = @()
-        foreach ($line in ($cout -split '\\r?\\n')) {
-          $s = [string]$line
-          if ($s -match 'CS0012' -and $s -match '[\\u201c"]([A-Za-z0-9_.]+),') { $missing += $Matches[1] }
-        }
-        if ($missing.Count -eq 0) { break }
-        $added = $false
-        foreach ($m in ($missing | Select-Object -Unique)) {
-          $rp = Resolve-Ref $m
-          if ($rp) { $allArgs += ('/reference:' + $rp); $added = $true }
-        }
-        if (-not $added) { break }
-      }
-      if ($cscExit -ne 0) { throw ('csc: ' + $cout) }
-    }
-    Add-Type -Path $dll
-    emit 'ENG:modern'
-    $res = [FcStt]::Run($script:out, $script:stop, $targetDev)
-    if ($res -eq 'ok') { exit 0 }
-  } catch {
-    emit ('ERR:[stt] ' + $_.Exception.Message)
-    try { [System.IO.File]::WriteAllText($failFlag, [string](Get-Date), $utf8) } catch {}
-  }
-}
-
-# ---- Vosk 离线神经识别（随安装包内置，优先于 SAPI） ----
-# 在若干候选目录里找 libvosk.dll；找不到则跳过，自然回退 SAPI。
-$voskDir = ''
-$vCands = @()
-if ($env:FC_STT_VOSK) { $vCands += $env:FC_STT_VOSK }
-try { $vCands += (Join-Path ([System.IO.Directory]::GetCurrentDirectory()) 'vosk') } catch {}
-try { $vCands += (Join-Path $env:LOCALAPPDATA 'FC-STT\\vosk') } catch {}
-try { $vCands += (Join-Path $env:TEMP 'fc-stt-vosk') } catch {}
-# 兼容两种布局：<dir>\\libvosk.dll 或 <dir>\\vosk\\libvosk.dll（wheel 解压后多一层）
-$voskDllFound = ''
-foreach ($vc in $vCands) {
-  if (-not $vc) { continue }
-  foreach ($sub in @('', 'vosk')) {
-    $p = if ($sub) { Join-Path (Join-Path $vc $sub) 'libvosk.dll' } else { Join-Path $vc 'libvosk.dll' }
-    try { if (Test-Path -LiteralPath $p) { $voskDllFound = $p; break } } catch {}
-  }
-  if ($voskDllFound) { break }
-}
-if ($voskDllFound) { $voskDir = Split-Path -Parent $voskDllFound }
-emit ('DBG:vosk_dir=' + $(if ($voskDir) { $voskDir } else { '(none)' }))
-if ($recordOnly -or $voskDir) {
-  try {
     $vDll = Join-Path $env:TEMP '${nm.voskDll}.dll'
     if (-not (Test-Path -LiteralPath $vDll)) {
       $vCs = Join-Path $env:TEMP '${nm.voskDll}.cs'
@@ -9845,145 +9528,17 @@ ${vcs}
       if ($vp.ExitCode -ne 0) { throw ('csc: ' + (($vco + ' ' + $vce).Trim())) }
     }
     Add-Type -Path $vDll
-    if ($voskDir) { [FcVosk]::SetDllDir($voskDir) }
-    [FcVosk]::RecordOnly = ($recordOnly -eq 1)
-    if (${sp} -gt 0) {
-      if ($recordOnly) { emit 'ENG:whisper' } else { emit 'ENG:vosk' }
-      $vr = [FcVosk]::RunHttp($script:out, $script:stop, $voskDir, ${sp})
-    } else {
-      if ($recordOnly) { emit 'ENG:whisper' } else { emit 'ENG:vosk' }
-      $vr = [FcVosk]::Run($script:out, $script:stop, $voskDir)
-    }
+    [FcVosk]::RecordOnly = $true
+    emit 'ENG:whisper'
+    $vr = [FcVosk]::RunHttp($script:out, $script:stop, '', ${sp})
     if ($vr -eq 'ok') { exit 0 }
     emit ('DBG:vosk_failed=' + $vr)
-  } catch {
+    exit 1
+} catch {
     emit ('ERR:[vosk] ' + $_.Exception.Message)
-  }
+    exit 1
 }
-if ($recordOnly) { exit 1 }
 
-# ---- SAPI5 continuous recognition (sync Recognize loop, no event pump) ----
-emit 'ENG:legacy'
-# 加载 System.Speech（部分精简系统/服务器版未随 .NET 安装该程序集，需按路径兜底加载）
-$sapiOk = $false
-try { Add-Type -AssemblyName System.Speech -ErrorAction Stop; $sapiOk = $true } catch { $sapiOk = $false }
-if (-not $sapiOk) {
-  $cands = @()
-  $gacDir = Join-Path $env:WINDIR 'Microsoft.NET/assembly/GAC_MSIL/System.Speech'
-  if (Test-Path -LiteralPath $gacDir) { $cands += @(Get-ChildItem -LiteralPath $gacDir -Recurse -Filter 'System.Speech.dll' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) }
-  foreach ($dd in @('Microsoft.NET/Framework64/v4.0.30319','Microsoft.NET/Framework/v4.0.30319')) {
-    $p = Join-Path $env:WINDIR ($dd + '/System.Speech.dll')
-    if (Test-Path -LiteralPath $p) { $cands += $p }
-  }
-  foreach ($p in $cands) { try { Add-Type -Path $p -ErrorAction Stop; $sapiOk = $true; break } catch {} }
-}
-if (-not $sapiOk) {
-  emit 'DBG:sapi_missing=1'
-  emit 'ERR:本机缺少 System.Speech（.NET 语音组件），无法使用离线 SAPI 识别；现代语音引擎也未能启动。请安装 Windows 中文语音识别组件（设置 → 时间和语言 → 语音）后重试。'
-  if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
-  try { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-prevdev.txt') -Force -ErrorAction SilentlyContinue } catch {}
-  exit 1
-}
-# 列出已安装的桌面识别器（确认 zh-CN 引擎存在），结果回显到 UI 便于诊断
-try {
-  $recogs = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | ForEach-Object { $_.Culture.Name })
-  emit ('DBG:recognizers=' + ($recogs -join ','))
-} catch { emit ('DBG:recognizers=(err) ' + $_.Exception.Message) }
-# 若 DLL 已编译，把默认录音设备切到录像用的同一设备（与录像对齐）
-if (Test-Path -LiteralPath $script:dllPath) {
-  try { Add-Type -Path $script:dllPath } catch {}
-  try {
-    $prevf = Join-Path $env:TEMP 'fc-stt-prevdev.txt'
-    if (Test-Path -LiteralPath $prevf) {
-      $oldPrev = Get-Content -LiteralPath $prevf -ErrorAction SilentlyContinue
-      if ($oldPrev) { try { [FcAudio]::RestoreDefault($oldPrev) } catch {} }
-    }
-    $script:prevDev = [FcAudio]::GetDefaultCaptureId()
-    try { [System.IO.File]::WriteAllText((Join-Path $env:TEMP 'fc-stt-prevdev.txt'), $script:prevDev, $utf8) } catch {}
-    if ($targetDev) {
-      $r = [FcAudio]::SetDefaultByName($targetDev)
-      emit ('DBG:device_switch=' + $r)
-      Start-Sleep -Milliseconds 500
-      # 验证切换是否真的生效：重读默认设备名
-      try {
-        $defRec2 = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Multimedia\\Sound Mapper' -ErrorAction SilentlyContinue).Record
-        if (-not $defRec2) { $defRec2 = '(未读取到)' }
-        emit ('DBG:default_after_switch=' + $defRec2)
-      } catch {}
-    }
-  } catch { emit ('DBG:device_switch_err ' + $_.Exception.Message) }
-}
-try {
-  $ci = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')
-  $script:eng = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $ci
-  $script:eng.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
-  $script:eng.SetInputToDefaultAudioDevice()
-} catch {
-  emit ('ERR:init ' + $_.Exception.Message)
-  if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
-  exit 1
-}
-try {
-  $defRec = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Multimedia\\Sound Mapper' -ErrorAction SilentlyContinue).Record
-  if (-not $defRec) { $defRec = '(未读取到)' }
-  emit ('DBG:default_rec_device=' + $defRec)
-} catch { emit 'DBG:default_rec_device=(读取失败)' }
-emit 'DBG:sapi_ready=1'
-# 关键：把识别主循环整体包进 try/catch。在 run_command 的非交互宿主里若有异常，
-# 不再让它冒泡成 CLIXML 吞掉真因，而是把 类型/消息/HRESULT/出错位置/调用栈 写进输出文件，
-# 前端解析后直接显示——这是定位“手动能跑、应用里崩”的关键。
-try {
-# 与“手动 PowerShell 已验证可用”的写法严格对齐：
-#   1) 不再设置 InitialSilenceTimeout / BabbleTimeout（手动可用版本没有这两行；
-#      而应用内日志恰好停在 default_rec_device 之后、audio_level 之前，中间只有这两条赋值）
-#   2) 用 Recognize(TimeSpan) 限时 2 秒一轮，而不是无限阻塞的 Recognize()
-# 注意：$eng.AudioLevel 恒为 0（未订阅 AudioLevelUpdated 事件时不更新），不能据此判断有无声音，
-#       所以不再上报电平/无声音告警，改为上报轮次，避免误报“未收到麦克风信号”。
-$round = 0
-$slice = [TimeSpan]::FromSeconds(2)
-emit 'DBG:loop_start=1'
-$alive = Join-Path $env:TEMP 'fc-stt-alive.txt'
-function Test-SttAlive { try { if (-not (Test-Path -LiteralPath $alive)) { return $true }; $age = ((Get-Date) - (Get-Item -LiteralPath $alive).LastWriteTime).TotalSeconds; return ($age -lt 10) } catch { return $true } }
-while ((-not (Test-Path -LiteralPath $script:stop)) -and (Test-SttAlive)) {
-  $round++
-  $r = $null
-  try { $r = $script:eng.Recognize($slice) } catch {
-    emit ('DBG:recognize_err ' + $_.Exception.Message)
-    Start-Sleep -Milliseconds 300
-    continue
-  }
-  if ($r -and $r.Text) {
-    emit ('DBG:round=' + $round + ' got=1')
-    emit ('TXT:' + $r.Text)
-  } else {
-    emit ('DBG:round=' + $round + ' got=0')
-  }
-}
-} catch {
-  $ex = $_
-  $et = ''
-  $em = ''
-  $eh = 0
-  try { $et = [string]$ex.Exception.GetType().FullName } catch {}
-  try { $em = [string]$ex.Exception.Message } catch {}
-  try { $eh = [int]$ex.Exception.HResult } catch {}
-  $pm = ''
-  try { $pm = [string]$ex.InvocationInfo.PositionMessage } catch {}
-  $pm = $pm.Replace([string][char]13, ' ').Replace([string][char]10, ' ')
-  emit ('DBG:worker_at=' + $pm)
-  $st = ''
-  try { $st = [string]$ex.ScriptStackTrace } catch {}
-  $st = $st.Replace([string][char]13, ' ').Replace([string][char]10, ' ')
-  emit ('DBG:worker_stack=' + $st)
-  # ERR 放最后：前端先收到 worker_at，再收到 ERR，就能把出错位置一并展示
-  emit ('ERR:[worker] ' + $et + ': ' + $em + ' | HRESULT=0x' + ('{0:X8}' -f $eh))
-}
-try { $script:eng.RecognizeAsyncCancel() } catch {}
-Start-Sleep -Milliseconds 150
-try { $script:eng.Dispose() } catch {}
-if ($script:prevDev) { try { [FcAudio]::RestoreDefault($script:prevDev) } catch {} }
-try { Remove-Item -LiteralPath (Join-Path $env:TEMP 'fc-stt-prevdev.txt') -Force -ErrorAction SilentlyContinue } catch {}
-exit 0
 `;
     },
 
@@ -10179,11 +9734,9 @@ exit 0
     },
 
     /* 建 graph 把麦克风流接进 ScriptProcessor，开始取 16k PCM：
-       ① 浏览器侧 VAD 断句（_vadFeed）→ 落盘 fc-stt-bseg-*.wav → 复用 _drainSegments 实时转写；
-       ② 同步累积给浏览器侧兜底（停止后整段落盘交 Qwen）；
-       ③ 若 _feedUrl 已被 worker 赋值，最佳努力 POST 给 C#（本机网络放行时 C# 也会同步落盘/断句）。
-       注意：不再依赖本机 HTTP 能否送达——断句完全在浏览器侧完成，彻底绕开 WebView2 把
-       127.0.0.1 请求拦掉（PNA 预检不通过）的问题。AC 与 stream 已提前准备好，这里只建图。 */
+       ① 同步累积给浏览器侧兜底（停止后整段落盘交 Qwen）；
+       ② 若 _feedUrl 已被 worker 赋值，最佳努力 POST 给本机 HTTP 写盘桥。
+       内存录音不依赖本机 HTTP 能否送达。AC 与 stream 已提前准备好，这里只建图。 */
     _startStreamFeed() {
       if (this._feedSp) return true;                  // graph 已建
       if (!this._feedAc || !this._feedStream) return false;
@@ -10199,46 +9752,45 @@ exit 0
             const buf = e.inputBuffer;
             const f = buf.getChannelData(0);
             const srcRate = buf.sampleRate || (ac && ac.sampleRate) || 48000;
-            let samples;
+            let i16, sum = 0;
             if (Math.abs(srcRate - 16000) < 1) {
-              samples = f;
+              i16 = new Int16Array(f.length);
+              for (let i = 0; i < f.length; i++) {
+                let s = f[i]; if (s > 1) s = 1; else if (s < -1) s = -1;
+                const v = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
+                i16[i] = v;
+                sum += v * v;
+              }
             } else {
-              // WebView2 常忽略 AudioContext 的 16000 提示，实际仍为 48k；
-              // 必须手动线性重采样到 16k，否则语音被拉慢约 3 倍，识别几乎全错。
+              // WebView2 常忽略 16kHz 提示；直接重采样到目标 Int16 缓冲，避免中间普通数组
               const step = srcRate / 16000;
               let pos = this._rsPos || 0;
-              const out = [];
-              while (pos < f.length - 1) {
-                const i0 = pos | 0;
-                const fr = pos - i0;
-                out.push(f[i0] * (1 - fr) + f[i0 + 1] * fr);
+              const count = Math.max(0, Math.ceil((f.length - 1 - pos) / step));
+              i16 = new Int16Array(count);
+              for (let n = 0; n < count; n++) {
+                const i0 = pos | 0, fr = pos - i0;
+                let s = f[i0] * (1 - fr) + f[i0 + 1] * fr;
+                if (s > 1) s = 1; else if (s < -1) s = -1;
+                const v = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
+                i16[n] = v;
+                sum += v * v;
                 pos += step;
               }
-              this._rsPos = pos - f.length;
-              if (this._rsPos < 0) this._rsPos = 0;
-              samples = out;
+              this._rsPos = Math.max(0, pos - f.length);
             }
-            if (!samples || !samples.length) return;
-            const i16 = new Int16Array(samples.length);
-            let sum = 0;
-            for (let i = 0; i < samples.length; i++) {
-              let s = samples[i]; if (s > 1) s = 1; else if (s < -1) s = -1;
-              const v = s < 0 ? (s * 32768) | 0 : (s * 32767) | 0;
-              i16[i] = v;
-              sum += v * v;
-            }
+            if (!i16.length) return;
             const rms = Math.round(Math.sqrt(sum / i16.length));
             this._nativeLvl = rms;
             if (rms > (this._nativeLvlMax || 0)) this._nativeLvlMax = rms;
             // 总采样时钟不设上限；内存 PCM 是权威录音，写盘桥只是它的实时镜像。
             this._recSamples = (this._recSamples || 0) + i16.length;
             if (this._feedPcmSamples < MAX_PCM_SAMPLES) {
-              const copy = i16.slice();
               try {
-                this._feedPcmChunks.push(copy);
-                this._feedPcmSamples += copy.length;
+                // 内存录音与 HTTP 队列共享同一只读块，不再为每次回调额外 slice 一份
+                this._feedPcmChunks.push(i16);
+                this._feedPcmSamples += i16.length;
                 // 每约 4 秒合并为一个本机 HTTP POST，不再逐块启动 PowerShell 写盘。
-                if (!this._sinkFailed) { this._sinkQueue.push(copy); this._sinkKick(); }
+                if (!this._sinkFailed) { this._sinkQueue.push(i16); this._sinkKick(); }
               } catch (e) {}
             }
             this._feedSentBytes += i16.byteLength;
@@ -10344,86 +9896,6 @@ exit 0
       this._feedStream = null;
     },
 
-    /* 浏览器侧 VAD：镜像 C# FeedPcm 的常量与状态机（阈值 320 RMS、静音 650ms、
-       最短 900ms、最长 8000ms、前置 300ms），在 16k 单声道 Int16 PCM 上逐块处理。
-       到句界就 _flushVadSegment 落盘一个分段 WAV 并交给 _drainSegments 实时转写。 */
-    _vadFeed(i16) {
-      if (!i16 || !i16.length) return;
-      const TH = 320, SIL = 650, MIN = 900, MAX = 8000, PRE = 300;
-      let sum = 0;
-      for (let i = 0; i < i16.length; i++) { const v = i16[i]; sum += v * v; }
-      const rms = Math.sqrt(sum / i16.length);
-      const ms = i16.length / 16;                 // 16 采样 = 1ms @16k
-      if (!this._vadBuf) { this._vadBuf = []; this._vadSamples = 0; }
-      if (rms >= TH) {
-        if (!this._vadSpeech) {
-          this._vadSpeech = true;
-          // 把静音期的 preroll 并入句首，避免吞掉词头
-          if (this._vadPre && this._vadPre.length) {
-            for (const p of this._vadPre) { this._vadBuf.push(p); this._vadSamples += p.length; }
-          }
-          this._vadPre = []; this._vadPreSamples = 0;
-        }
-        this._vadSilenceMs = 0;
-        this._vadBuf.push(i16.slice()); this._vadSamples += i16.length;
-      } else if (this._vadSpeech) {
-        this._vadBuf.push(i16.slice()); this._vadSamples += i16.length;
-        this._vadSilenceMs += ms;
-      } else {
-        // 静音期：维护 preroll 环形缓冲
-        if (!this._vadPre) { this._vadPre = []; this._vadPreSamples = 0; }
-        const copy = i16.slice();
-        this._vadPre.push(copy); this._vadPreSamples += copy.length;
-        const maxPre = (PRE * 16000) / 1000;     // 300ms ≈ 4800 samples
-        while (this._vadPreSamples > maxPre && this._vadPre.length > 1) {
-          this._vadPreSamples -= this._vadPre[0].length;
-          this._vadPre.shift();
-        }
-        return;
-      }
-      const totalMs = this._vadSamples / 16;
-      if (this._vadSpeech && ((this._vadSilenceMs >= SIL && totalMs >= MIN) || totalMs >= MAX)) {
-        this._flushVadSegment();
-      }
-    },
-
-    _resetVad() {
-      this._vadBuf = []; this._vadSamples = 0;
-      this._vadPre = []; this._vadPreSamples = 0;
-      this._vadSpeech = false; this._vadSilenceMs = 0;
-      this._vadSegSeq = 0;
-      this._vadWritePromise = null;
-    },
-
-    /* VAD 只用于“找静音切点”：一句结束（停顿 ≥650ms）时记录当前累计采样位置，
-       作为分段预转写的候选切点。不再逐句落盘（r43 那样会被本机文件桥拖慢界面）。 */
-    _flushVadSegment() {
-      const samples = this._vadSamples || 0;
-      this._vadBuf = []; this._vadSamples = 0;
-      this._vadSpeech = false; this._vadSilenceMs = 0;
-      this._vadPre = []; this._vadPreSamples = 0;
-      const MIN_SAMPLES = (900 * 16000) / 1000;   // 不足 900ms 视为噪声，不作切点
-      if (samples < MIN_SAMPLES) return;
-      if (this._live) {
-        const b = this._feedPcmSamples || 0;
-        const arr = this._live.boundaries;
-        if (!arr.length || b > arr[arr.length - 1]) arr.push(b);
-      }
-    },
-
-    _waitVadWrites() {
-      return this._vadWritePromise || Promise.resolve();
-    },
-
-    /* 清理上一轮残留的浏览器侧分段文件（fc-stt-bseg-*.wav）。fire-and-forget。 */
-    _cleanBrowserSegFiles() {
-      try {
-        this.invokePowerShell(
-          "try { Get-ChildItem -LiteralPath $env:TEMP -Filter 'fc-stt-bseg-*.wav' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}"
-        ).catch(() => {});
-      } catch (e) {}
-    },
-
     /* r57：清理 %TEMP% 下本软件产生的临时文件。启动时 + 退出时各跑一次，覆盖「正常退出」
        与「崩溃/强杀（beforeunload 来不及触发）」两种情况，避免临时文件长期占用磁盘。
        只动本软件前缀（fc-stt-* / FC-TTS-*），并保留会影响下次启动的文件：
@@ -10466,7 +9938,6 @@ exit 0
       this._voskWaveFail = '';
       this._voskWaveDevs = '';
       this._voskWaveUsed = '';
-      this._nativeModeWarned = false;
       this._nativeCbs = 0;
       this._lastNativeSecShown = -1;   // r56：原生模式状态栏“已采 N 秒”的上次显示值，避免重复写 DOM
       this._nativeLvl = 0;
@@ -10483,7 +9954,6 @@ exit 0
       this._feedPcmChunks = [];
       this._feedPcmSamples = 0;
       this._recSamples = 0;
-      this._inc = null;                 // r61：不再逐片 PowerShell 写盘
       this._sinkQueue = [];
       this._sinkPumping = false;
       this._sinkPromise = null;
@@ -10494,9 +9964,7 @@ exit 0
       this._feedSentBytes = 0;
       this._feedNoDataWarned = false;
       this._feedUrl = null;
-      this._resetVad();
       this._stopStreamFeed();
-      this._cleanBrowserSegFiles();   // 清掉上轮残留的浏览器侧分段文件（fire-and-forget）
       this._devList = '';
       this._devSwitch = '';
       this._hintShown = false;
@@ -10572,7 +10040,7 @@ exit 0
           try { console.warn('[stt] 写盘桥未启动，改用内存切片（功能不受影响）：' + (reason || '')); } catch (e) {}
         }
       };
-      this._workerPromise = this._runBigPowerShell(this._workerScript('', streamPort)).then(
+      this._workerPromise = this._runBigPowerShell(this._workerScript(streamPort)).then(
         () => bridgeExited('本机写盘桥已退出'),
         (err) => {
           const decoded = this._clixmlToText((err && err.message != null) ? String(err.message) : String(err));
@@ -10587,15 +10055,6 @@ exit 0
         this._offlineHinted = true;
         u.toast('为保证纯离线识别（不联网），请确认已在「设置 → 隐私和安全性 → 语音」中关闭「联机语音识别」。', 'info', 5000);
       }
-    },
-
-    /* 浏览器枚举出的设备名形如「默认值 - 麦克风 (...)」，并非真实设备名，
-       传给 SetDefaultByName 必然 not_found，因此直接视为“不切换”。 */
-    _cleanTargetDevice() {
-      const t = (this.targetDevice || '').trim();
-      if (!t) return '';
-      if (/^(默认值|默认|default)/i.test(t)) return '';
-      return t;
     },
 
     /* Whisper（whisper.cpp）整段精转写：录完/停止后对 fc-stt-capture.wav 做带标点的准确转写。
@@ -10813,119 +10272,6 @@ exit 0
       return this._buildWavBlobFromChunks(this._feedPcmChunks, this._feedPcmSamples || 0);
     },
 
-    /* ===================== 边录边存（录音期间增量落盘） =====================
-       背景：PakePlus 的 run_command 每次都要新起一个 powershell.exe（慢盘/杀软下每次 1~4 秒），
-       若把整段 1MB 音频都堆到“停止后”一次性分片写入，34 秒录音要等 1~3 分钟。
-       这里改成：录音过程中把 PCM 按 20250 字节（3 的倍数，base64 恰 27000 字符、无填充）切成片，
-       用一个串行后台队列持续写盘；停止时最多只剩尾巴 + 一次合并，几秒内即可转写。
-       任何一步失败都置 inc.error，调用方自动降级回原来的“整段一次性写盘”，保证不丢功能。 */
-    _incReset() {
-      // 清掉上一轮可能残留的增量分片（只匹配本应用前缀，安全），fire-and-forget
-      try {
-        this.invokePowerShell("try { Get-ChildItem -LiteralPath $env:TEMP -Filter 'fc-stt-ipart-*.txt' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue } catch {}").catch(() => {});
-      } catch (e) {}
-      const tag = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
-      this._inc = {
-        tag: tag,
-        prefix: 'fc-stt-ipart-' + tag + '-',
-        buf: new Uint8Array(0),
-        bufLen: 0,          // buf 中尚未成片的有效字节
-        totalBytes: 0,      // 已定片（含末片）的 PCM 字节数，用于合并时校验
-        parts: 0,           // 已成功写入的分片数
-        seq: 0,             // 下一个分片序号（与 parts 同步推进）
-        q: [],              // 待写入的 base64 分片
-        pumping: false,
-        drainPromise: null,
-        useCmd: true,       // 用 -Command 明文传片（载荷大）；连续失败 3 次后永久降级
-        cmdFails: 0,
-        error: null
-      };
-    },
-
-    /* 把新采到的 16k 单声道 Int16 PCM 追加进增量缓冲；攒够一片就编码入队并异步写盘。 */
-    _incAppend(i16) {
-      const inc = this._inc;
-      if (!inc || inc.error || !i16 || !i16.length) return;
-      const PART = 20250;   // 20250 = 3*6750，btoa 后恰为 27000 字符、绝不带 '=' 填充
-      let u8;
-      try { u8 = new Uint8Array(i16.buffer, i16.byteOffset || 0, i16.byteLength); }
-      catch (e) { inc.error = '增量编码失败'; return; }
-      try {
-        const need = inc.bufLen + u8.length;
-        if (need > inc.buf.length) {
-          let cap = inc.buf.length || PART * 2;
-          while (cap < need) cap *= 2;
-          const nb = new Uint8Array(cap);
-          nb.set(inc.buf.subarray(0, inc.bufLen));
-          inc.buf = nb;
-        }
-        inc.buf.set(u8, inc.bufLen);
-        inc.bufLen = need;
-        while (inc.bufLen >= PART) {
-          const slice = inc.buf.subarray(0, PART);
-          let b64;
-          try { b64 = btoa(String.fromCharCode.apply(null, slice)); }
-          catch (e) { inc.error = '增量编码失败'; return; }
-          inc.q.push(b64);
-          inc.buf.copyWithin(0, PART, inc.bufLen);
-          inc.bufLen -= PART;
-          inc.totalBytes += PART;
-        }
-        this._incKick();
-      } catch (e) { inc.error = '增量保存异常'; }
-    },
-
-    /* 串行泵：逐片写盘。新片在泵运行期间入队也不会卡住（泵尾会自检再启动）。 */
-    _incKick() {
-      const inc = this._inc;
-      if (!inc || inc.pumping || inc.error) return;
-      inc.pumping = true;
-      inc.drainPromise = (async () => {
-        try {
-          while (inc.q.length && !inc.error) {
-            const b64 = inc.q.shift();
-            const name = inc.prefix + String(inc.seq).padStart(6, '0') + '.txt';
-            const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
-            const script = "[IO.File]::WriteAllText((Join-Path $env:TEMP " + q(name) + "), " + q(b64) + ", [System.Text.Encoding]::ASCII)";
-            let ok = false;
-            if (inc.useCmd) {
-              try { await this.invokePowerShellCmd(script); ok = true; inc.cmdFails = 0; }
-              catch (e) {
-                inc.cmdFails++;
-                if (inc.cmdFails >= 3) inc.useCmd = false;   // 连续失败才降级，避免一次抖动拖慢全程
-              }
-            }
-            if (!ok) {
-              try { await this.invokePowerShell(script); }
-              catch (e) { inc.error = '分片写入失败：' + ((e && e.message) || e); break; }
-            }
-            inc.seq++; inc.parts++;
-            // 录音中顺带显示“已实时保存 X 秒”，让用户看到保存确实在后台进行
-            try {
-              if (this.listening) {
-                this.setStatus('正在录音（构建' + BUILD_TAG + '）：已实时保存 ' + Math.round(inc.totalBytes / 32000) + ' 秒音频…说完点击「停止转写」', 'ok');
-              }
-            } catch (e) {}
-          }
-        } finally { inc.pumping = false; }
-        if (inc.q.length && !inc.error) this._incKick();
-      })();
-    },
-
-    /* 等待增量队列全部写盘完成（带超时，避免极端情况永久挂起）。 */
-    async _incIdle(maxMs) {
-      const inc = this._inc;
-      if (!inc) return;
-      const deadline = Date.now() + (maxMs || 180000);
-      while (inc.q.length || inc.pumping) {
-        if (inc.error) break;
-        if (Date.now() > deadline) { inc.error = '增量保存超时'; break; }
-        if (!inc.pumping && inc.q.length) this._incKick();
-        if (inc.drainPromise) { try { await inc.drainPromise; } catch (e) {} }
-        else await new Promise(r => setTimeout(r, 30));
-      }
-    },
-
     /* 标准 44 字节 WAV 头（16kHz/单声道/16bit），与 _buildWavBlobFromChunks 完全一致。 */
     _wavHeaderBytes(dataLen) {
       const h = new Uint8Array(44);
@@ -10940,69 +10286,14 @@ exit 0
       return h;
     },
 
-    /* 把增量缓冲里不足一片的尾巴也写成最后一片（最后一片允许带 '=' 填充，不影响拼接解码），
-       并等队列写盘完成。返回是否无错。停止前若要“从磁盘分片切片”必须先调用它。 */
-    async _incFlushRemainder() {
-      const inc = this._inc;
-      if (!inc || inc.error) return false;
-      if (inc.bufLen > 0) {
-        let b64;
-        try { b64 = btoa(String.fromCharCode.apply(null, inc.buf.subarray(0, inc.bufLen))); }
-        catch (e) { inc.error = '末片编码失败'; return false; }
-        inc.q.push(b64);
-        inc.totalBytes += inc.bufLen;
-        inc.bufLen = 0;
-        this._incKick();
-      }
-      await this._incIdle(180000);
-      return !inc.error;
-    },
-
-    /* 收尾：写入末片 → 等队列清空 → 一次性合并所有分片为 WAV（只起 1 个 PowerShell）。
-       成功返回完整路径；失败/无数据返回 ''（调用方降级到整段写盘）。 */
-    async _incFinish(wavName) {
-      const inc = this._inc;
-      if (!inc || inc.error) return '';
-      const flushed = await this._incFlushRemainder();
-      if (!flushed) return '';
-      if (inc.parts === 0) return '';   // 没有可用音频
-      if (inc.error || inc.parts === 0) return '';
-      const q = (s) => "'" + String(s).replace(/'/g, "''") + "'";
-      let hdrB64;
-      try { hdrB64 = btoa(String.fromCharCode.apply(null, this._wavHeaderBytes(inc.totalBytes))); }
-      catch (e) { return ''; }
-      const total = inc.totalBytes, nParts = inc.parts, prefix = inc.prefix;
-      const joinScript =
-        "$ps=@([IO.Directory]::GetFiles($env:TEMP, " + q(prefix + '*.txt') + ") | Sort-Object); " +
-        "if ($ps.Count -ne " + nParts + ") { throw ('分片缺失：写入 ' + $ps.Count + ' / 应为 ' + " + nParts + ") }; " +
-        "$sb=New-Object System.Text.StringBuilder; foreach($p in $ps){ [void]$sb.Append([IO.File]::ReadAllText($p)) }; " +
-        "$b=[Convert]::FromBase64String($sb.ToString()); " +
-        "if ($b.Length -ne " + total + ") { throw ('分片数据不完整：' + $b.Length + ' / 应为 ' + " + total + ") }; " +
-        "$h=[Convert]::FromBase64String(" + q(hdrB64) + "); " +
-        "$out=[System.Array]::CreateInstance([byte], " + (total + 44) + "); " +
-        "[Array]::Copy($h,0,$out,0,44); [Array]::Copy($b,0,$out,44,$b.Length); " +
-        "[IO.File]::WriteAllBytes((Join-Path $env:TEMP " + q(wavName) + "), $out); " +
-        "$ps | Remove-Item -Force -ErrorAction SilentlyContinue; " +
-        "(Join-Path $env:TEMP " + q(wavName) + ")";
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const out = String((await this.invokePowerShell(joinScript)) || '').trim();
-          if (out) { inc.q = []; inc.parts = 0; return out; }
-        } catch (e) {}
-      }
-      return '';
-    },
-
-    /* ===================== 边说边转（分段预转写 + 实时显示） =====================
-       模型是离线非流式的，做不到逐字流式。这里用“分段精转写”折中：
-       - 录音期间 PCM 已由 _inc 持续写盘；VAD 只在静音处给出切点。
-       - 每累积约 40 秒（尽量对齐静音），就从磁盘分片里切出这一段 → 单独喂 Qwen → 文字立即显示。
+    /* ===================== 边说边转（固定窗口预转写 + 实时显示） =====================
+       模型是离线非流式的，做不到逐字流式。这里用固定 25 秒窗口预转写：
+       - 每累积 25 秒，从 HTTP 镜像或内存 PCM 切出这一段 → 单独喂 Qwen → 文字立即显示。
        - 停止时只补“最后一段”，再与已转出的段落拼接；不必整段重跑，长录音停止后等待大幅缩短。
        - 任一步失败都退回原来的“整段精转写”，绝不丢能力。 */
     _liveReset() {
       this._liveStop();
       this._live = {
-        boundaries: [],   // 静音切点（累计采样位置）
         done: 0,          // 已成功转写到的累计采样位置
         seq: 0,           // 分段 wav 序号
         busy: false,      // 是否有一次分段转写在跑
@@ -11022,12 +10313,6 @@ exit 0
     _liveStop() {
       const live = this._live;
       if (live && live.timer) { try { clearInterval(live.timer); } catch (e) {} live.timer = null; }
-    },
-
-    _livePruneBoundaries() {
-      const live = this._live;
-      if (!live) return;
-      while (live.boundaries.length && live.boundaries[0] <= live.done) live.boundaries.shift();
     },
 
     /* 固定 25 秒窗口：坐标始终来自浏览器内存 PCM；写盘桥已覆盖该窗口时直接切文件，
@@ -11647,29 +10932,6 @@ exit 0
       }
     },
 
-    async _handleWorkerExit(errMsg) {
-      this._stopPolling();
-      this._stopStreamFeed();
-      this.listening = false;
-      this._engineActive = null;
-      this.invokePowerShell(this._restoreDevScript()).catch(() => {});
-      if (this._whisperOnly) {
-        if (errMsg) this.setStatus('录音进程已结束（' + errMsg + '），正在整理转写结果…', '');
-        await this._finalizeStt();
-        return;
-      }
-      if (errMsg) {
-        this.setStatus('离线识别已退出：' + errMsg, 'error');
-        u.toast('语音识别已退出：' + errMsg, 'error', 5000);
-      } else if (!this.finalText.trim()) {
-        this.setStatus('识别已结束，未识别到内容。请确认麦克风可用、环境安静。', '');
-      } else {
-        this.setStatus('已停止转写。', '');
-      }
-      this.syncBtn();
-      this.render();
-    },
-
     _stopPolling() {
       if (this._pollTimer) { clearTimeout(this._pollTimer); this._pollTimer = null; }
     },
@@ -11736,14 +10998,10 @@ exit 0
       else { this._idlePolls++; }
       this._maybeSilenceHint();
       this._checkNoData();
-      const delay = this._idlePolls >= IDLE_BACKOFF_AFTER ? POLL_IDLE : POLL_ACTIVE;
+      // 端口与 WAV 就绪后只需低频读取心跳；启动阶段仍快速轮询，避免延迟开启镜像
+      const delay = (this._feedUrl && this._voskWav) ? 3000
+        : (this._idlePolls >= IDLE_BACKOFF_AFTER ? POLL_IDLE : POLL_ACTIVE);
       this._pollTimer = setTimeout(() => this._poll(), delay);
-    },
-
-    /* 采集诊断：C# 侧收到的字节（来自心跳）、浏览器发出的字节、当前模式，用于定位“录不到声音”。 */
-    _captureBytes() {
-      const m = /bytes=(\d+)/.exec(this._voskHb || '');
-      return m ? parseInt(m[1], 10) : 0;
     },
 
     _captureDiagText() {
@@ -11774,60 +11032,6 @@ exit 0
       const t = '【构建' + BUILD_TAG + '】未采集到麦克风音频（音频通道被挂起或麦克风无输入）。请先点击页面任意位置后重试，并确认麦克风未静音、默认录音设备正确。' + this._captureDiagText();
       this.setStatus(t, 'error');
       try { u.toast('语音转写：' + t, 'error', 9000); } catch (e) {}
-    },
-
-    /* r52：原生优先——等待 C# 原生采集心跳（bytes>0）证明已在写盘。成功返回 true，超时返回 false。 */
-    async _probeNative(maxMs) {
-      const t0 = Date.now();
-      while (Date.now() - t0 < maxMs) {
-        if (this._nativeOk && this._voskWav) return true;
-        if (!this.listening) return false;
-        await new Promise(r => setTimeout(r, 250));
-      }
-      return !!(this._nativeOk && this._voskWav);
-    },
-
-    /* r59：等到麦克风真正出过声（心跳 lvl≥阈值）再返回 true；超时返回 false。
-       阈值 12 对应 RMS：数字静音≈0，真实环境底噪通常≥十几。设备上电延迟（USB/蓝牙）
-       期间 lvl 恒为 0，此时绝不能提示“可以开始讲话”。 */
-    async _awaitFirstSound(maxMs) {
-      const t0 = Date.now();
-      let lastSec = -1;
-      while (Date.now() - t0 < maxMs) {
-        if (!this.listening) return false;
-        if ((this._nativeLvlMax || 0) >= 12) return true;
-        // r60：明确提示“先不要说话”，并显示已等秒数与实时音量（音量 0 = 设备还没激活），
-        // 让用户直观看到“还没好”，避免抢话导致开头丢失。
-        const waited = Math.round((Date.now() - t0) / 1000);
-        if (waited !== lastSec) {
-          lastSec = waited;
-          this.setStatus('麦克风启动中（构建' + BUILD_TAG + '）：已等 ' + waited + ' 秒·音量 ' + (this._nativeLvl || 0) + '（音量 0 = 还没就绪）。请先不要说话，等「可以开始讲话」提示后再开口。', 'ok');
-        }
-        await new Promise(r => setTimeout(r, 200));
-      }
-      return (this._nativeLvlMax || 0) >= 12;
-    },
-
-    /* r51：长录音（党政会议约 1 小时）只能靠 C# 原生 waveIn 直写磁盘。
-       浏览器兜底路径每次写盘都要新起一个 powershell.exe（冷启动 1~4 秒、串行），
-       5 分钟就积压到 _pickFinalWav 的 240s 超时，且录音中不出文字。
-       故录音超过 NATIVE_MODE_HINT_MS 仍未检测到原生心跳 → 一次性告警，让用户尽早核对，
-       而不是录到数分钟才发现白录。状态栏里的 模式/wave_fail/录音设备 可定位根因。 */
-    _checkNativeMode() {
-      if (this._nativeModeWarned || !this.listening || !this._whisperOnly) return;
-      if (this._nativeOk && this._voskWav) return;
-      if (Date.now() - this._startTs < NATIVE_MODE_HINT_MS) return;
-      this._nativeModeWarned = true;
-      const fail = this._voskWaveFail ? ('wave_fail=' + this._voskWaveFail) : '';
-      const devs = this._voskWaveDevs ? ('录音设备=' + this._voskWaveDevs + '个') : '';
-      const t = '【构建' + BUILD_TAG + '】警告：原生直写采集未激活' +
-        (fail ? '（' + fail + '）' : '') +
-        '，当前为浏览器兜底模式' + (devs ? '；' + devs : '') +
-        '。长录音停止后可能出现“保存超时”，且录音中可能不出文字。请检查：' +
-        '①麦克风是否被其他程序（含录像）独占；②Windows 默认录音设备是否正确；' +
-        '③设置→隐私→麦克风→允许桌面应用访问（开启）。诊断：' + this._captureDiagText();
-      this.setStatus(t, 'error');
-      try { u.toast('语音转写：' + t, 'error', 12000); } catch (e) {}
     },
 
     /* 聆听超过 SILENCE_HINT_MS 仍无文字 → 提示可能的设备/音量问题（只提示一次） */
@@ -11897,7 +11101,6 @@ exit 0
 
     _onDiag(msg) {
       this._lastDiag = msg;
-      try { console.log('[stt]', 'DBG:', msg); } catch (e) {}
       if (msg.indexOf('devices=') === 0) { this._devList = msg.slice(8); return; }
       if (msg.indexOf('worker_at=') === 0) { this._workerAt = msg.slice('worker_at='.length); return; }
       if (msg.indexOf('recognizers=') === 0) { this._recognizers = msg.slice('recognizers='.length); return; }
@@ -12485,9 +11688,10 @@ exit 0
 
     /* ----------------------------- render loop ----------------------------- */
     loop(ts) {
-      // 扩展屏播放时，主屏预览最多 30fps 重绘，把 GPU/CPU 让给播放窗口和录像
+      // 按工程帧率绘制即可；扩展屏播放时主屏最多 30fps，避免空耗 GPU/CPU
       const presenting = FC.present && FC.present.isOpen();
-      if (presenting && this._lastDraw && ts - this._lastDraw < 32) {
+      const fps = presenting ? 30 : Math.min(60, Math.max(10, store.project.fps || 30));
+      if (this._lastDraw && ts - this._lastDraw < 1000 / fps - 1) {
         this.lastFrame = player.playing ? this.lastFrame : ts;
       } else if (player.playing && !store.isExporting) {
         const dur = store.duration();
@@ -12568,6 +11772,7 @@ exit 0
         if (!chip) return;
         this.filter = chip.dataset.filter;
         $$('.chip', $('media-filters')).forEach(c => c.classList.toggle('active', c === chip));
+        this.renderQuickPresets();
         this.refreshAssets();
       });
 
@@ -12722,7 +11927,6 @@ exit 0
       const items = this.mediaAssets();
       $('asset-count').textContent = items.length;
       list.innerHTML = items.map(a => this.assetCardHTML(a, false)).join('');
-      this.renderQuickPresets();
     },
     scheduleAssetRefresh() {
       // 批量导入时会把多次刷新合并成一次，避免反复重建含缩略图的素材列表
