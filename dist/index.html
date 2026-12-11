@@ -2545,6 +2545,8 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
             <option value="none">关闭</option>
           </select>
         </label>
+        <button class="mini-btn" id="stt-import-btn" title="导入音频文件（mp3 / wav / m4a / aac / ogg / flac 等），自动转写为文字">导入</button>
+        <input type="file" id="stt-import-file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.wma" hidden="">
         <label class="stt-check"><input type="checkbox" id="stt-auto-rec" checked="">录像时自动转写</label>
       </div>
       <div class="stt-actions">
@@ -8364,7 +8366,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
   const NATIVE_MODE_HINT_MS = 15000; // 录音这么久仍未激活原生直写 → 告警（浏览器兜底撑不住长录音）
-  const BUILD_TAG = 'r62';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r64';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8407,6 +8409,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _whisperExe: '',
     _whisperModel: '',
     _whisperBusy: false,
+    _importBusy: false,         // 正在转写导入的音频文件（防止重复点击）
     _whisperChecked: false,
     _whisperOnly: true,
     _qwenWarmPromise: null,   // 最近一次模型缓存预热的 Promise
@@ -10292,8 +10295,7 @@ exit 0
             this._sinkQueue.length = 0;
             if (!this._sinkWarned) {
               this._sinkWarned = true;
-              try { console.warn('[stt] 本机写盘桥不可用，改用内存切片'); } catch (e) {}
-              try { u.toast('快速写盘桥不可用，已切换内存录音；转写仍会继续，停止后保存可能较慢。', 'error', 6000); } catch (e) {}
+              try { console.warn('[stt] 本机写盘桥不可用，改用内存切片（功能不受影响）'); } catch (e) {}
             }
             break;
           }
@@ -10565,7 +10567,9 @@ exit 0
         this._stopPolling();
         if (!this._sinkWarned) {
           this._sinkWarned = true;
-          try { u.toast('快速写盘桥未启动，已使用内存录音；转写仍会继续。', 'error', 6000); } catch (e) {}
+          // 写盘桥只是“实时镜像”，失败会自动改用内存切片，功能与转写结果不受影响，
+          // 因此不再弹 toast（此前会在转写中途闪一下，让用户误以为出故障）。
+          try { console.warn('[stt] 写盘桥未启动，改用内存切片（功能不受影响）：' + (reason || '')); } catch (e) {}
         }
       };
       this._workerPromise = this._runBigPowerShell(this._workerScript('', streamPort)).then(
@@ -11041,8 +11045,13 @@ exit 0
           if (sec !== this._lastNativeSecShown) {
             this._lastNativeSecShown = sec;
             const lvl = this._nativeLvl || 0;
-            const volTxt = lvl >= 12 ? ('音量 ' + lvl) : '音量 0（请检查麦克风是否静音）';
-            this.setStatus('正在录音·' + (this._audioModeLabel || '话筒') + '（构建' + BUILD_TAG + '）：已采 ' + sec + ' 秒·' + volTxt + '，约每 25 秒出一段字…说完点击「停止转写」', lvl >= 12 ? 'ok' : 'error');
+            const src = this._audioModeLabel || '话筒';
+            const sysLike = (src === '系统声音' || src === '话筒+系统声音' || src === '录像音源');
+            // 系统声音在没人播放时本来就静音，不能提示“检查麦克风静音”（会误导）
+            const volTxt = lvl >= 12
+              ? ('音量 ' + lvl)
+              : (sysLike ? '当前暂无声音输出' : '音量 0（请检查麦克风是否静音）');
+            this.setStatus('正在录音·' + src + '（构建' + BUILD_TAG + '）：已采 ' + sec + ' 秒·' + volTxt + '，约每 25 秒出一段字…说完点击「停止转写」', (lvl >= 12 || sysLike) ? 'ok' : 'error');
           }
         } catch (e) {}
       }
@@ -11171,6 +11180,118 @@ exit 0
       this.finalText = s;
       this.interimText = '';
       try { this.render(); } catch (e) {}
+    },
+
+    /* 导入音频文件 → 自动转写。
+       浏览器把文件解码成 PCM，重采样为 16k 单声道，装入与实时转写完全相同的内存 PCM 池，
+       再按 25 秒窗口逐段喂 Qwen。好处：不经过麦克风/环回，音质无损、静音文件也能转，
+       也不必先播放。结果同样带标点，可正常导出 TXT / 加入字幕轨。 */
+    async transcribeFile(file) {
+      if (!file) return;
+      if (this.listening) { try { u.toast('请先停止当前转写，再导入音频', 'info', 2600); } catch (e) {} return; }
+      if (this._importBusy) { try { u.toast('正在转写导入的音频，请稍候…', 'info', 2200); } catch (e) {} return; }
+      if (file.size > 150 * 1024 * 1024) {
+        try { u.toast('音频文件过大（超过 150MB），请先压缩或裁剪后再导入', 'error', 6000); } catch (e) {}
+        return;
+      }
+      this._importBusy = true;
+      const btn = $('stt-import-btn');
+      const setBtn = (busy) => { if (btn) { btn.disabled = busy; btn.textContent = busy ? '转写中…' : '导入'; } };
+      setBtn(true);
+      const AC = window.AudioContext || window.webkitAudioContext;
+      let ac = null;
+      try {
+        this.setStatus('正在读取音频：' + file.name, '');
+        const buf = await file.arrayBuffer();
+        ac = new AC();
+        let audio = null;
+        try { audio = await ac.decodeAudioData(buf); }
+        catch (e) { throw new Error('无法解码该音频（格式不受支持或文件已损坏）'); }
+        if (!audio || !audio.duration) throw new Error('音频内容为空');
+
+        this.setStatus('正在重采样为 16kHz 单声道…（' + Math.round(audio.duration) + ' 秒）', '');
+        const i16 = this._downmixTo16k(audio);
+        if (!i16.length) throw new Error('音频内容为空');
+
+        // 装入权威内存 PCM：与实时转写共用同一套切片/转写逻辑
+        this._feedPcmChunks = [i16];
+        this._feedPcmSamples = i16.length;
+        this._recSamples = i16.length;
+        this._nativeOk = false;
+        this._nativeBytes = 0;
+        this._voskWav = '';
+        this._sinkFailed = 'import';     // 强制走内存切片，不碰写盘桥/旧 waveIn
+        this._audioModeLabel = '导入音频';
+        this._liveReset();
+        this._runToken++;
+        const token = this._runToken;
+
+        if (!this._whisperExe) {
+          await this._withTimeout(this._checkWhisper(true), 30000, null);
+        }
+        if (!this._whisperExe) throw new Error('未找到 Qwen 离线识别组件（请确认 D:\\hhsp\\qwen 存在）');
+
+        const WINDOW = 16000 * 25;
+        const total = i16.length;
+        const n = Math.max(1, Math.ceil(total / WINDOW));
+        this._recDurSec = Math.round(total / 16000);
+        for (let i = 0, s0 = 0; s0 < total; i++, s0 += WINDOW) {
+          if (token !== this._runToken) return;
+          const s1 = Math.min(s0 + WINDOW, total);
+          this.setStatus('正在转写导入音频：第 ' + (i + 1) + ' / ' + n + ' 段（' +
+            Math.round(Math.min(s1, total) / 16000) + ' / ' + this._recDurSec + ' 秒）…', '');
+          await this._liveRunChunk(s0, s1, token);
+        }
+        this._applyLiveText();
+        const chars = (this.finalText || '').replace(/\s/g, '').length;
+        if (chars) {
+          this.setStatus('导入音频转写完成：' + file.name + '（约 ' + this._recDurSec + ' 秒，' + chars + ' 字，' + n + ' 段）。', 'ok');
+          try { u.toast('音频转写完成：' + chars + ' 字', 'success', 3000); } catch (e) {}
+        } else {
+          this.setStatus('导入音频未转出文字：' + file.name + '（可能是纯音乐/静音，或音量为 0）。', 'error');
+          try { u.toast('该音频未转出文字（可能是纯音乐或静音）', 'error', 5000); } catch (e) {}
+        }
+        try { this.render(); } catch (e) {}
+      } catch (e) {
+        const msg = (e && e.message) || String(e) || '导入失败';
+        this.setStatus('导入音频失败：' + msg, 'error');
+        try { u.toast('导入音频失败：' + msg, 'error', 6000); } catch (e2) {}
+      } finally {
+        try { if (ac) ac.close(); } catch (e) {}
+        this._importBusy = false;
+        setBtn(false);
+      }
+    },
+
+    /* 任意采样率/声道 → 16kHz 单声道 Int16（线性插值，O(n)）。
+       不用 OfflineAudioContext：超长音频会受其内存/长度限制，这里更稳也更快。 */
+    _downmixTo16k(audio) {
+      const inRate = audio.sampleRate || 48000;
+      const ch0 = audio.getChannelData(0);
+      const ch1 = audio.numberOfChannels > 1 ? audio.getChannelData(1) : null;
+      const total = ch0.length;
+      if (!total) return new Int16Array(0);
+      const ratio = inRate / 16000;
+      const outLen = Math.max(1, Math.round(total / ratio));
+      const out = new Int16Array(outLen);
+      const last = total - 1;
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const i0 = pos | 0;
+        const frac = pos - i0;
+        const n1 = i0 < last ? i0 + 1 : last;
+        const a0 = ch0[i0] || 0;
+        const a1 = ch0[n1] || 0;
+        let v = a0 + (a1 - a0) * frac;
+        if (ch1) {
+          const b0 = ch1[i0] || 0;
+          const b1 = ch1[n1] || 0;
+          v = (v + (b0 + (b1 - b0) * frac)) * 0.5;
+        }
+        if (v > 1) v = 1; else if (v < -1) v = -1;
+        out[i] = v < 0 ? (v * 32768) | 0 : (v * 32767) | 0;
+      }
+      return out;
     },
 
     async _waitLiveIdle(maxMs) {
@@ -11812,8 +11933,10 @@ exit 0
         if (mc) this._nativeCbs = parseInt(mc[1], 10) || 0;
         // r59：心跳里的 lvl 是最近 2 秒的有效音量（RMS）。bytes>0 只证明回调在跑，
         // lvl 才能证明设备真在拾音（0 附近=数字静音，多半是设备上电延迟/被静音）。
+        // r63：r61 起采音在浏览器（getUserMedia/环回），音量由 onaudioprocess 实时计算，
+        // 是权威值；C# 只当写盘桥、没有 waveIn 数据，心跳恒为 lvl=0，绝不能用它覆盖。
         const ml = /(?:^|\s)lvl=(\d+)/.exec(this._voskHb);
-        if (ml) {
+        if (ml && !this._streamMode) {
           const v = parseInt(ml[1], 10) || 0;
           this._nativeLvl = v;
           if (v > (this._nativeLvlMax || 0)) this._nativeLvlMax = v;
@@ -11843,6 +11966,8 @@ exit 0
       // 桌面应用麦克风访问是否被系统隐私设置拒绝（WebView2 能用但 SAPI 收不到声的主因之一）
       if (msg.indexOf('mic_consent=') === 0) {
         this._micConsent = msg.slice('mic_consent='.length);
+        // r63：采音已由浏览器 getUserMedia 完成，C# 的 SAPI 权限状态与本次录音无关，不再据此告警
+        if (this._streamMode) return;
         if (/deny/i.test(this._micConsent) && this.listening && !this._micConsentWarned) {
           this._micConsentWarned = true;
           const t = '系统已禁止桌面应用访问麦克风（SAPI 收不到声音）。请打开：设置 → 隐私和安全性 → 麦克风 → 开启「允许桌面应用访问麦克风」。';
@@ -11852,6 +11977,8 @@ exit 0
         return;
       }
       if (msg.indexOf('no_audio_signal=1') === 0) {
+        // r63：这是旧 SAPI/waveIn 链路的信号；当前采音在浏览器侧，收到也不代表无输入
+        if (this._streamMode) return;
         if (!this._noAudioWarned && this.listening) {
           this._noAudioWarned = true;
           const t = '未检测到麦克风输入信号（电平持续为 0）。请检查：①麦克风未静音；②Windows「默认录音设备」是否为你正在说话的麦；③设置 → 隐私和安全性 → 麦克风 → 「允许桌面应用访问麦克风」是否开启。';
@@ -11863,6 +11990,8 @@ exit 0
       if (msg.indexOf('device_switch=') === 0) {
         const st = msg.slice(14);
         this._devSwitch = st;
+        // r63：浏览器采音不依赖 SAPI 的录音设备切换结果，避免无意义告警
+        if (this._streamMode) return;
         if (st !== 'ok' && this.listening) {
           const map = {
             not_found: '未找到与录像设备同名的录音设备，识别继续使用 Windows 默认设备，可能导致"自己说话转不出"。请在录像设置中改用默认设备，或把目标麦设为系统默认录音设备。',
@@ -11885,7 +12014,7 @@ exit 0
         try { console.warn('[stt] 写盘桥错误，继续使用内存录音：' + msg); } catch (e) {}
         if (!this._sinkWarned) {
           this._sinkWarned = true;
-          try { u.toast('快速写盘桥不可用，已切换内存录音；转写仍会继续。', 'error', 6000); } catch (e) {}
+          // 同上：桥失败不弹提示，避免转写途中闪出误导性告警。
         }
         return;
       }
@@ -12310,6 +12439,7 @@ exit 0
       this.updateEmpty();
       this.setSideTab('media');
       this.initAudioSource();
+      this.initSttImport();
 
       const vol = $('master-volume');
       vol.value = Math.round(store.masterVolume * 100);
@@ -13263,6 +13393,25 @@ exit 0
     },
     openHelp() { this.openModal('help-modal'); },
     openSTT() { this.openModal('stt-modal'); if (FC.stt) FC.stt.render(); },
+
+    /* 语音转写「导入」：选择音频文件后自动转写（不经麦克风/系统声音）。 */
+    initSttImport() {
+      const btn = $('stt-import-btn');
+      const file = $('stt-import-file');
+      if (!btn || !file || !FC.stt) return;
+      btn.addEventListener('click', () => {
+        if (FC.stt.listening) { u.toast('请先停止当前转写，再导入音频', 'info', 2600); return; }
+        file.value = '';
+        file.click();
+      });
+      file.addEventListener('change', () => {
+        const f = file.files && file.files[0];
+        if (!f) return;
+        FC.stt.transcribeFile(f).catch(e => {
+          try { u.toast('导入音频失败：' + ((e && e.message) || e), 'error', 5000); } catch (_) {}
+        });
+      });
+    },
 
     /* 音源选择（录像与语音转写共用）：顶部与转写面板两处下拉始终同步。 */
     initAudioSource() {
