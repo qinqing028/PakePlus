@@ -1,7 +1,7 @@
-<html lang="zh-CN" data-trae-theme="light" style="--timeline-h: 280px;"><head>
+<html lang="zh-CN" style="--timeline-h: 280px;" data-trae-theme="light"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>突发事件非线编短视频编辑系统</title>
+<title>突发事件短视频编辑系统</title>
 <link rel="icon" href="data:,">
 <style>
 /* =========================================================
@@ -73,7 +73,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .project-meta{font-size:11px;color:var(--text-2);padding:5px 10px;border-radius:7px;background:#0b0f14;border:1px solid var(--border-soft);font-variant-numeric:tabular-nums;white-space:nowrap}
 .scene-select{display:flex;align-items:center;gap:6px;padding:4px 10px 4px 9px;border-radius:8px;background:linear-gradient(180deg,#1a2230,#131922);border:1px solid #2b3848}
 .scene-ic{width:15px;height:15px;color:#f59e0b;flex:none}
-.scene-select .select{width:160px;height:28px;background:transparent;border:none;padding:0 22px 0 4px;color:#e8eef5;font-size:12px;font-weight:600}
+.scene-select .select{width:120px;height:28px;background:transparent;border:none;padding:0 22px 0 4px;color:#e8eef5;font-size:12px;font-weight:600}
 .scene-select .select option{background:#161d27;color:#e8eef5}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 14px;border-radius:8px;font-size:12.5px;font-weight:600;white-space:nowrap;transition:.16s;border:1px solid transparent}
 .btn svg{width:15px;height:15px}
@@ -1484,7 +1484,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentcolor; stroke-width:
 .project-meta { font-size: 11px; color: var(--text-2); padding: 5px 10px; border-radius: 7px; background: rgb(11, 15, 20); border: 1px solid var(--border-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .scene-select { display: flex; align-items: center; gap: 6px; padding: 4px 10px 4px 9px; border-radius: 8px; background: linear-gradient(rgb(26, 34, 48), rgb(19, 25, 34)); border: 1px solid rgb(43, 56, 72); }
 .scene-ic { width: 15px; height: 15px; color: rgb(245, 158, 11); flex: 0 0 auto; }
-.scene-select .select { width: 160px; height: 28px; background: transparent; border: none; padding: 0px 22px 0px 4px; color: rgb(232, 238, 245); font-size: 12px; font-weight: 600; }
+.scene-select .select { width: 120px; height: 28px; background: transparent; border: none; padding: 0px 22px 0px 4px; color: rgb(232, 238, 245); font-size: 12px; font-weight: 600; }
 .scene-select .select option { background: rgb(22, 29, 39); color: rgb(232, 238, 245); }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 34px; padding: 0px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; white-space: nowrap; transition: 0.16s; border: 1px solid transparent; }
 .btn svg { width: 15px; height: 15px; }
@@ -2066,7 +2066,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark"><span>SC</span></div>
-      <div class="brand-text"><strong>突发事件非线编短视频编辑系统</strong></div>
+      <div class="brand-text"><strong>突发事件短视频编辑系统</strong></div>
     </div>
     <div class="topbar-right">
       <div class="project-meta" id="project-meta">1920 × 1080 · 30fps</div>
@@ -2241,7 +2241,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
       <section class="side-pane" id="pane-voice">
         <div class="tts-panel">
-          <div class="tts-tip" id="tts-tip">正在检测桌面环境…</div>
+          <div class="tts-tip" id="tts-tip" hidden="">正在检测桌面环境…</div>
 
           <div class="tts-label"><span>配音文本</span><span id="tts-count">0/500</span></div>
           <textarea id="tts-text" maxlength="500" placeholder="输入需要转为语音的文字（最多 500 字）
@@ -2409,7 +2409,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 <input type="file" id="file-input" multiple="" hidden="" accept="video/*,.mkv,.avi,.mov,.m4v,image/*,.txt,audio/*,.m4a,.aac,.flac,.ogg,.wav,.mp3">
 <input type="file" id="txt-input" hidden="" accept=".txt,text/plain">
 
-<div class="modal-root" id="modal-root">
+<div class="modal-root open" id="modal-root">
   <div class="modal-backdrop" data-close="1"></div>
 
   <div class="modal export-modal" id="export-modal">
@@ -2421,7 +2421,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       <div class="export-grid">
         <div class="form-block">
           <label class="form-label">文件名</label>
-          <input class="input" id="export-name" value="突发事件非线编短视频编辑系统作品">
+          <input class="input" id="export-name" value="突发事件短视频编辑系统作品">
         </div>
         <div class="form-block span-2">
           <label class="form-label">保存位置</label>
@@ -2525,7 +2525,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     </div>
   </div>
 
-  <div class="modal stt-modal" id="stt-modal">
+  <div class="modal stt-modal show" id="stt-modal">
     <div class="modal-head">
       <div><h2>语音转文字 · 实时语音识别</h2></div>
       <button class="icon-btn" data-close="1"><svg><use href="#i-close"></use></svg></button>
@@ -6009,7 +6009,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       const type = this.mime.split(';')[0];
       this.blob = new Blob(this.chunks, { type });
       const ext = this.formatName(this.mime) === 'MP4' ? 'mp4' : 'webm';
-      const rawName = (this.els.name.value || store.project.name || '突发事件非线编短视频编辑系统作品').trim() || '突发事件非线编短视频编辑系统作品';
+      const rawName = (this.els.name.value || store.project.name || '突发事件短视频编辑系统作品').trim() || '突发事件短视频编辑系统作品';
       this.filename = rawName.replace(/\.(mp4|webm)$/i, '') + '.' + ext;
 
       this.els.progress.hidden = true;
@@ -6032,7 +6032,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
       }
       const fmt = this.els.format.value;
       const ext = fmt === 'webm' ? 'webm' : 'mp4';
-      const base = (this.els.name.value || '突发事件非线编短视频编辑系统作品')
+      const base = (this.els.name.value || '突发事件短视频编辑系统作品')
         .trim().replace(/\.(mp4|webm)$/i, '') || '作品';
       try {
         const handle = await window.showSaveFilePicker({
@@ -6774,7 +6774,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
   // 仅用于 file:// 直接打开时的旧式弹窗（同源 about:blank + 画布串流）
   const POPUP_HTML = `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>突发事件非线编短视频编辑系统 · 扩展屏播放</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>突发事件短视频编辑系统 · 扩展屏播放</title>
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor:none}
 #fc-present-video{width:100vw;height:100vh;object-fit:contain;background:#000;display:block}
@@ -8063,14 +8063,29 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       return String(result == null ? '' : result).trim();
     },
 
+    /* 判断字符串是否纯 base64。
+       不用正则 .test()：V8 正则引擎对超长字符串（配音返回的音频 base64 可达
+       数 MB）会递归回溯，抛 "Maximum call stack size exceeded"。改用逐字符扫描，
+       线性时间、常数栈深。 */
+    _isBase64(s, minLen) {
+      minLen = minLen || 16;
+      if (!s || s.length < minLen) return false;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        // A-Z 65-90 | a-z 97-122 | 0-9 48-57 | + 43 | / 47 | = 61
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+              (c >= 48 && c <= 57) || c === 43 || c === 47 || c === 61)) return false;
+      }
+      return true;
+    },
     /* 从可能混有提示信息的输出里取出 base64 主体 */
     pickBase64(out) {
       if (!out) return '';
       const lines = String(out).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       for (let i = lines.length - 1; i >= 0; i--) {
-        if (/^[A-Za-z0-9+/=]{16,}$/.test(lines[i])) return lines[i];
+        if (this._isBase64(lines[i])) return lines[i];
       }
-      return /^[A-Za-z0-9+/=]+$/.test(out) ? out : '';
+      return this._isBase64(out, 1) ? String(out).trim() : '';
     },
 
     /* 本软件离线运行：只保留普通话（简体中文）离线语音，排除在线合成语音 */
@@ -8412,7 +8427,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r67';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r71';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -11303,7 +11318,6 @@ ${vcs}
       const ready = await this.waitReady(1500);
       if (ready) { await this._startOffline(); return; }
       if (SR) {
-        u.toast('当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。', 'info', 4500);
         this._runWeb();
         return;
       }
@@ -11456,7 +11470,6 @@ ${vcs}
           this._warmup();
           this.setStatus('已就绪：使用 Windows 离线语音识别（不联网）。点击「开始转写」后实时显示。', '');
         } else if (SR) {
-          this.setStatus('当前为浏览器环境，使用在线识别（需联网）。离线识别请在 PakePlus 桌面版中使用。', '');
         } else {
           this.setStatus('当前环境不支持语音识别。离线识别请在 PakePlus 桌面版中使用。', 'error');
           const b = $('btn-stt-toggle');
