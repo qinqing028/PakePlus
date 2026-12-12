@@ -2241,7 +2241,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
       <section class="side-pane" id="pane-voice">
         <div class="tts-panel">
-          <div class="tts-tip" id="tts-tip">正在检测桌面环境…</div>
+          <div class="tts-tip" id="tts-tip" hidden="">正在检测桌面环境…</div>
 
           <div class="tts-label"><span>配音文本</span><span id="tts-count">0/500</span></div>
           <textarea id="tts-text" maxlength="500" placeholder="输入需要转为语音的文字（最多 500 字）
@@ -2251,7 +2251,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
             <span>朗读者</span>
             <button class="tts-link" id="btn-tts-refresh" type="button">刷新</button>
           </div>
-          <select id="tts-voice"><option value="">正在检测桌面环境…</option></select>
+          <select id="tts-voice" disabled=""><option value="">请选择朗读者</option></select>
 
           <div class="tts-range">
             <span>语速</span>
@@ -2547,7 +2547,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
         </label>
         <button class="mini-btn" id="stt-import-btn" title="导入音频文件（mp3 / wav / m4a / aac / ogg / flac 等），自动转写为文字">导入</button>
         <input type="file" id="stt-import-file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.wma" hidden="">
-        <button class="mini-btn" id="stt-summary-btn" title="对转写文字生成摘要/会议纪要，插入到文本最前面（调用本地 Ollama）">摘要</button>
+        <button class="mini-btn" id="stt-summary-btn" title="对转写文字提取要点摘要，插入到文本最前面（纯本地、无需安装）">摘要</button>
         <label class="stt-check"><input type="checkbox" id="stt-auto-rec" checked="">录像时自动转写</label>
       </div>
       <div class="stt-actions">
@@ -8042,11 +8042,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       }
       const tip = $('tts-tip');
       if (tip) tip.hidden = true;
-      this.fillSelect([], '请在 PakePlus 桌面版中使用');
-      if (!this._envWarned) {
-        this._envWarned = true;
-        u.toast('当前为浏览器环境，离线配音不可用（需调系统语音引擎）。请用 PakePlus 打包成 exe 后运行。', 'error', 5000);
-      }
+      this.fillSelect([], '请选择朗读者');
       this.syncButton();
     },
 
@@ -8101,7 +8097,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
       if (this.loaded || this.loading) return;
       // 切到配音面板时再确认一次（含重试），避免因注入时序误判
       if (!await this.waitReady(800)) {
-        this.fillSelect([], '请在 PakePlus 桌面版中使用');
+        this.fillSelect([], '请选择朗读者');
         return;
       }
       this.loading = true;
@@ -8297,7 +8293,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
         }
       }
       if (!this.available()) {
-        this.setStatus('当前为浏览器环境，配音需在 PakePlus 桌面版中使用。', 'error');
         return;
       }
       const meta = this.voices.find(v => v.id === voiceId) || {};
@@ -8428,7 +8423,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r74';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r76';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -11284,7 +11279,7 @@ ${vcs}
             this.syncBtn();
           } else if (name === 'network') {
             this._shouldListen = false; this.listening = false; this.interimText = '';
-            this.setStatus('在线识别需要网络连接。如需离线使用，请用 PakePlus 打包桌面版（使用 Windows 本地识别）。', 'error');
+            this.setStatus('在线识别需要网络连接。', 'error');
             this.syncBtn();
           } else if (name === 'audio-capture') {
             this._shouldListen = false; this.listening = false;
@@ -11309,7 +11304,7 @@ ${vcs}
         this.rec.start();
         this.listening = true;
         this._engineActive = 'web';
-        this.setStatus('正在聆听…（浏览器在线识别，需联网）', 'ok');
+        this.setStatus('正在聆听…', 'ok');
       } catch (err) {}
       this.syncBtn();
       this.render();
@@ -11327,7 +11322,6 @@ ${vcs}
         this._runWeb();
         return;
       }
-      u.toast('当前环境不支持语音识别。离线识别需使用 PakePlus 桌面版。', 'error', 3800);
     },
 
     async stop() {
@@ -11413,8 +11407,8 @@ ${vcs}
       }
     },
 
-    /* 对转写文字生成摘要/会议纪要：调用本地 Ollama（127.0.0.1:11434，离线不联网），
-       结果插入到文本框文字的最前面。模型自动从已安装列表中优先选 qwen 系列。 */
+    /* 对转写文字提取要点摘要：纯本地算法（位置/长度/应急关键词/去冗余打分），
+       不联网、不装模型、不挑硬件，结果插入到文本框文字的最前面。 */
     async summarize() {
       if (this._summaryBusy) return;
       const source = (this.finalText || '').trim();
@@ -11423,9 +11417,9 @@ ${vcs}
       const btn = $('stt-summary-btn');
       if (btn) { btn.disabled = true; btn.dataset._t = btn.textContent; btn.textContent = '生成中…'; }
       try {
-        this.setStatus('正在调用本地 Ollama 生成摘要（首次需加载模型，请稍候）…', '');
-        const summary = await this._ollamaSummarize(source);
-        if (!summary) throw new Error('模型返回为空');
+        this.setStatus('正在生成摘要…', '');
+        const summary = this._ruleSummarize(source);
+        if (!summary) throw new Error('未能提取到要点');
         this.finalText = '【摘要】\n' + summary.trim() + '\n\n———— 原文 ————\n\n' + this.finalText;
         this.render();
         this.setStatus('摘要已生成并插入到文本最前面。', '');
@@ -11437,31 +11431,68 @@ ${vcs}
       }
     },
 
-    async _ollamaSummarize(text) {
-      const base = 'http://127.0.0.1:11434';
-      // 1) 探测服务是否在线、已安装哪些模型（_withTimeout 出错/超时返回 fallback）
-      const tags = await this._withTimeout(fetch(base + '/api/tags', { method: 'GET' }), 8000, null);
-      if (!tags) throw new Error('无法连接本地 Ollama（' + base + '），请确认已启动 Ollama 服务');
-      let json = null;
-      try { json = await tags.json(); } catch (e) {}
-      const models = (json && Array.isArray(json.models)) ? json.models : [];
-      if (!models.length) throw new Error('Ollama 已启动但未拉取模型，请先执行：ollama pull qwen2.5:7b');
-      const preferred = ['qwen2.5:7b', 'qwen2.5:14b', 'qwen2.5:3b', 'qwen2.5', 'qwen2:7b', 'qwen2'];
-      const model = preferred.find(m => models.some(x => x && x.name === m)) || models[0].name;
-      // 2) 生成摘要（stream:false 一次性返回；给足超时，摘要可能较慢）
-      const prompt = '请将以下语音转写内容归纳为一份简洁清晰的中文摘要（类似会议纪要），分要点列出，' +
-        '保留关键信息、结论与待办事项，不要逐句复述原文：\n\n' + text;
-      const resp = await this._withTimeout(fetch(base + '/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: model, prompt: prompt, stream: false, options: { temperature: 0.3 } })
-      }), 300000, null);
-      if (!resp) throw new Error('生成超时（模型可能较慢或文本过长），请稍后重试');
-      let data = null;
-      try { data = await resp.json(); } catch (e) {}
-      const out = (data && typeof data.response === 'string') ? data.response.trim() : '';
-      if (!out) throw new Error('模型返回为空（HTTP ' + (resp.status || '?') + '）');
-      return out;
+    /* 抽取式摘要：从原文中挑出关键句，按原文顺序输出为要点列表。
+       打分维度：句首位置（开篇/结尾更重要）、句长（适中加分）、应急领域关键词命中、
+       句首信息词、含数字；并用字符 bigram Jaccard 去冗余，避免选到意思重复的句子。 */
+    _ruleSummarize(text) {
+      const raw = String(text).split(/[。！？!?；;\n\r]+/);
+      const sents = raw.map(s => s.trim()).filter(s => s.length >= 4);
+      const total = sents.length;
+      if (total === 0) return '';
+      if (total <= 2) return sents.join('。') + '。';
+
+      const KW = ['应急', '救援', '抢险', '搜救', '被困', '疏散', '转移', '安置', '伤亡', '遇难',
+        '死亡', '受伤', '失联', '物资', '捐赠', '灾情', '损失', '倒塌', '泄漏', '泄露', '爆炸',
+        '起火', '洪水', '滑坡', '泥石流', '地震', '台风', '暴雨', '预警', '响应', '指挥', '部署',
+        '措施', '进展', '通报', '原因', '调查', '善后', '恢复', '重建', '截至', '目前', '现场',
+        '工作组', '专家组', '启动', '暂停', '限行', '管制'];
+      const LEAD = ['截至', '目前', '当前', '据', '据悉', '通报', '消息称', '记者'];
+
+      const scores = sents.map((s, i) => {
+        let sc = 0;
+        if (i === 0) sc += 3;
+        if (i === total - 1) sc += 1.5;
+        if (i <= 1) sc += 1;
+        const len = s.length;
+        if (len >= 8 && len <= 80) sc += 1.5;
+        else if (len > 120) sc -= 1;
+        for (const k of KW) if (s.includes(k)) sc += 1;
+        for (const k of LEAD) if (s.startsWith(k)) sc += 1;
+        if (/\d/.test(s)) sc += 0.5;
+        return sc;
+      });
+
+      const bigram = s => {
+        const set = new Set();
+        for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2));
+        return set;
+      };
+      const gramSets = sents.map(bigram);
+      const jaccard = (a, b) => {
+        let inter = 0;
+        for (const g of a) if (b.has(g)) inter++;
+        const denom = a.size + b.size - inter;
+        return denom ? inter / denom : 0;
+      };
+
+      const K = Math.min(8, Math.max(3, Math.ceil(total / 2)));
+      const order = sents.map((_, i) => i).sort((a, b) => scores[b] - scores[a]);
+      const chosen = [];
+      const chosenGrams = [];
+      for (const idx of order) {
+        if (chosen.length >= K) break;
+        const g = gramSets[idx];
+        let dup = false;
+        for (const cg of chosenGrams) {
+          if (jaccard(g, cg) > 0.55) { dup = true; break; }
+        }
+        if (dup) continue;
+        chosen.push(idx);
+        chosenGrams.push(g);
+      }
+      chosen.sort((a, b) => a - b);
+      const lines = chosen.map((idx, n) => (n + 1) + '. ' + sents[idx]);
+      return '（从原文提取 ' + chosen.length + ' 句要点）\n' + lines.join('\n');
     },
 
     render() {
@@ -11523,7 +11554,7 @@ ${vcs}
           this.setStatus('已就绪：使用 Windows 离线语音识别（不联网）。点击「开始转写」后实时显示。', '');
         } else if (SR) {
         } else {
-          this.setStatus('当前环境不支持语音识别。离线识别请在 PakePlus 桌面版中使用。', 'error');
+          this.setStatus('当前环境不支持语音识别。', 'error');
           const b = $('btn-stt-toggle');
           if (b) b.disabled = true;
         }
