@@ -1,4 +1,4 @@
-<html lang="zh-CN" style="--timeline-h: 280px;" data-trae-theme="light"><head>
+<html lang="zh-CN" data-trae-theme="light" style="--timeline-h: 280px;"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>突发事件短视频编辑系统</title>
@@ -2241,7 +2241,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 
       <section class="side-pane" id="pane-voice">
         <div class="tts-panel">
-          <div class="tts-tip" id="tts-tip" hidden="">正在检测桌面环境…</div>
+          <div class="tts-tip" id="tts-tip">正在检测桌面环境…</div>
 
           <div class="tts-label"><span>配音文本</span><span id="tts-count">0/500</span></div>
           <textarea id="tts-text" maxlength="500" placeholder="输入需要转为语音的文字（最多 500 字）
@@ -2409,7 +2409,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
 <input type="file" id="file-input" multiple="" hidden="" accept="video/*,.mkv,.avi,.mov,.m4v,image/*,.txt,audio/*,.m4a,.aac,.flac,.ogg,.wav,.mp3">
 <input type="file" id="txt-input" hidden="" accept=".txt,text/plain">
 
-<div class="modal-root open" id="modal-root">
+<div class="modal-root" id="modal-root">
   <div class="modal-backdrop" data-close="1"></div>
 
   <div class="modal export-modal" id="export-modal">
@@ -2525,7 +2525,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
     </div>
   </div>
 
-  <div class="modal stt-modal show" id="stt-modal">
+  <div class="modal stt-modal" id="stt-modal">
     <div class="modal-head">
       <div><h2>语音转文字 · 实时语音识别</h2></div>
       <button class="icon-btn" data-close="1"><svg><use href="#i-close"></use></svg></button>
@@ -2547,6 +2547,7 @@ kbd { font-family: inherit; font-size: 13px; background: rgb(25, 31, 40); border
         </label>
         <button class="mini-btn" id="stt-import-btn" title="导入音频文件（mp3 / wav / m4a / aac / ogg / flac 等），自动转写为文字">导入</button>
         <input type="file" id="stt-import-file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.wma" hidden="">
+        <button class="mini-btn" id="stt-summary-btn" title="对转写文字生成摘要/会议纪要，插入到文本最前面（调用本地 Ollama）">摘要</button>
         <label class="stt-check"><input type="checkbox" id="stt-auto-rec" checked="">录像时自动转写</label>
       </div>
       <div class="stt-actions">
@@ -8427,7 +8428,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
   const POLL_IDLE = 1800;
   const IDLE_BACKOFF_AFTER = 3;
   const SILENCE_HINT_MS = 15000;   // 聆听这么久仍无字 → 提示设备/音量问题
-  const BUILD_TAG = 'r71';         // 界面显示的构建号，用于确认打包是否用到了最新代码
+  const BUILD_TAG = 'r74';         // 界面显示的构建号，用于确认打包是否用到了最新代码
 
   /* FNV-1a 32 位：用 C# 源码内容决定编译缓存的 DLL 文件名。
      源码不变（仅改界面/其他模块）时始终复用已编译 DLL，避免每次换版本都重新 csc 编译。 */
@@ -8471,6 +8472,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;cursor
     _whisperModel: '',
     _whisperBusy: false,
     _importBusy: false,         // 正在转写导入的音频文件（防止重复点击）
+    _summaryBusy: false,        // 正在生成摘要（防止重复点击）
     _whisperChecked: false,
     _whisperOnly: true,
     _qwenWarmPromise: null,   // 最近一次模型缓存预热的 Promise
@@ -11315,6 +11317,10 @@ ${vcs}
 
     async start() {
       if (this.listening || this._stopping) return;
+      // 重新开始前立刻作废旧的分段/精转写循环：_runToken 一变，_finalizeChunks、
+      // _liveRunChunk、_refineWithWhisper 等在各自检查点即退出，当前段结果丢弃、
+      // 不再刷新“正在转写第 X/Y 段”，避免与新流程互相覆盖状态。
+      this._runToken = (this._runToken || 0) + 1;
       const ready = await this.waitReady(1500);
       if (ready) { await this._startOffline(); return; }
       if (SR) {
@@ -11376,13 +11382,6 @@ ${vcs}
         el.textContent = text || '';
         el.className = 'stt-status' + (type ? ' ' + type : '');
       }
-      if (type === 'error') this.showErr(text);
-    },
-
-    showErr(msg) {
-      const el = $('stt-err');
-      if (el) { el.hidden = false; el.textContent = msg || ''; }
-      try { console.error('[stt]', msg); } catch (e) {}
     },
 
     clearErr() {
@@ -11412,6 +11411,57 @@ ${vcs}
           dot.remove();
         }
       }
+    },
+
+    /* 对转写文字生成摘要/会议纪要：调用本地 Ollama（127.0.0.1:11434，离线不联网），
+       结果插入到文本框文字的最前面。模型自动从已安装列表中优先选 qwen 系列。 */
+    async summarize() {
+      if (this._summaryBusy) return;
+      const source = (this.finalText || '').trim();
+      if (!source) { this.setStatus('没有可归纳的转写文字，请先转写或导入音频。', 'error'); return; }
+      this._summaryBusy = true;
+      const btn = $('stt-summary-btn');
+      if (btn) { btn.disabled = true; btn.dataset._t = btn.textContent; btn.textContent = '生成中…'; }
+      try {
+        this.setStatus('正在调用本地 Ollama 生成摘要（首次需加载模型，请稍候）…', '');
+        const summary = await this._ollamaSummarize(source);
+        if (!summary) throw new Error('模型返回为空');
+        this.finalText = '【摘要】\n' + summary.trim() + '\n\n———— 原文 ————\n\n' + this.finalText;
+        this.render();
+        this.setStatus('摘要已生成并插入到文本最前面。', '');
+      } catch (e) {
+        this.setStatus('生成摘要失败：' + (e && e.message ? e.message : String(e)), 'error');
+      } finally {
+        this._summaryBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = btn.dataset._t || '摘要'; }
+      }
+    },
+
+    async _ollamaSummarize(text) {
+      const base = 'http://127.0.0.1:11434';
+      // 1) 探测服务是否在线、已安装哪些模型（_withTimeout 出错/超时返回 fallback）
+      const tags = await this._withTimeout(fetch(base + '/api/tags', { method: 'GET' }), 8000, null);
+      if (!tags) throw new Error('无法连接本地 Ollama（' + base + '），请确认已启动 Ollama 服务');
+      let json = null;
+      try { json = await tags.json(); } catch (e) {}
+      const models = (json && Array.isArray(json.models)) ? json.models : [];
+      if (!models.length) throw new Error('Ollama 已启动但未拉取模型，请先执行：ollama pull qwen2.5:7b');
+      const preferred = ['qwen2.5:7b', 'qwen2.5:14b', 'qwen2.5:3b', 'qwen2.5', 'qwen2:7b', 'qwen2'];
+      const model = preferred.find(m => models.some(x => x && x.name === m)) || models[0].name;
+      // 2) 生成摘要（stream:false 一次性返回；给足超时，摘要可能较慢）
+      const prompt = '请将以下语音转写内容归纳为一份简洁清晰的中文摘要（类似会议纪要），分要点列出，' +
+        '保留关键信息、结论与待办事项，不要逐句复述原文：\n\n' + text;
+      const resp = await this._withTimeout(fetch(base + '/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: model, prompt: prompt, stream: false, options: { temperature: 0.3 } })
+      }), 300000, null);
+      if (!resp) throw new Error('生成超时（模型可能较慢或文本过长），请稍后重试');
+      let data = null;
+      try { data = await resp.json(); } catch (e) {}
+      const out = (data && typeof data.response === 'string') ? data.response.trim() : '';
+      if (!out) throw new Error('模型返回为空（HTTP ' + (resp.status || '?') + '）');
+      return out;
     },
 
     render() {
@@ -11446,6 +11496,8 @@ ${vcs}
       $('btn-stt-export').addEventListener('click', () => this.exportTxt(false));
       $('btn-stt-export-ts').addEventListener('click', () => this.exportTxt(true));
       $('btn-stt-add').addEventListener('click', () => this.addToTimeline());
+      const sumBtn = $('stt-summary-btn');
+      if (sumBtn) sumBtn.addEventListener('click', () => this.summarize());
       const auto = $('stt-auto-rec');
       if (auto) {
         auto.checked = this.autoWithRec;
