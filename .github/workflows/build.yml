@@ -82,4 +82,4 @@ jobs:
                   prerelease: false
                   publish: true
                   args: ${{ matrix.args }}
-                  renameArtifacts: '海海视频'
+                  renameArtifacts: 'haihaishipin'
